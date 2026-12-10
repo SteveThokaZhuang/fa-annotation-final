@@ -1,0 +1,4230 @@
+diff --git a/config/pipeline.v3.yaml b/config/pipeline.v3.yaml
+index 06c87ee..7f0671a 100644
+--- a/config/pipeline.v3.yaml
++++ b/config/pipeline.v3.yaml
+@@ -136,7 +136,7 @@ stage_models:
+     module: models/qwen3-fa-mfa/final_script/adapter.py
+     checkpoint: /hbt_share02/202610/ob/ob_ppl_env_data/audio_pipeline_optimized/models/qwen3-asr/checkpoints/Qwen3-ForcedAligner-0.6B
+     backend: public
+-    mfa_python: models/mfa/bin/python
++    mfa_python: sz-fa/models/mfa/bin/python
+     dictionary: models/mfa-english/dictionary/english_us_arpa.dict
+     acoustic_model: models/mfa-english/english_us_arpa.zip
+     mfa_jobs: 8
+diff --git a/models/qwen3-fa-mfa/README.md b/models/qwen3-fa-mfa/README.md
+index 601f483..b341583 100644
+--- a/models/qwen3-fa-mfa/README.md
++++ b/models/qwen3-fa-mfa/README.md
+@@ -1,27 +1,49 @@
+-# Qwen3 Forced Alignment + MFA
+-
+-The `source/` directory vendors the upstream implementation from
+-`FA_awaiting`, with language-adapter hooks for MFA lab text. The default
+-`final_script/adapter.py` uses English resources; `chinese_adapter.py` selects
+-Mandarin resources, and `multilingual_adapter.py` selects Japanese, Korean,
+-Thai, or Vietnamese resources. All adapters convert Rover alignment tasks to
+-the upstream row format, run Qwen forced alignment and optional MFA sentence
+-repair, and return the existing V3 `{text, chunk, words, language}` result.
+-
+-Model checkpoints and MFA runtime assets remain external and are configured by
+-the pipeline YAML.
+-
+-For `magicdata_chinese` and `basis-conversations-1500-zh`, V3 selects
+-`final_script/chinese_adapter.py`, the official `mandarin_china_mfa` dictionary,
+-and the official `mandarin_mfa` acoustic model. Run
+-`scripts/setup_mfa_mandarin.py` from a machine with the MFA runtime to install
+-those resources. Japanese, Korean, Thai, and Vietnamese datasets are selected
+-from `stage_models.align.mfa_by_language` automatically and use the matching
+-official MFA dictionary/acoustic model. Install those four pairs with
+-`scripts/setup_mfa_multilingual.py`. The Japanese adapter reuses Qwen's
+-`nagisa` word boundaries, while Thai can use MFA's language-aware tokenizer;
+-the MFA environment must include its normal Thai tokenizer dependency. To
+-inspect an existing run and re-align script-detected chunks, use
+-`scripts/scan_multilingual_mfa.py`. When the caller Python has `nagisa` (as
+-the Qwen ASR environment does), Japanese lab files use that tokenizer while
+-saved results retain the original transcript.
++# Default MFA-first hybrid FA patch
++
++The original V3 adapter paths now use `sz-fa/src/run_hybrid_fa.py` by default:
++
++1. Run language-specific MFA on every nonempty chunk.
++2. Replace multilingual chunks with Qwen FA.
++3. If Qwen emits zero-duration words, split into contiguous language runs and
++   align each audio subchunk with the matching MFA model. Invalid/collapsed
++   Qwen anchors use explicitly marked text-weighted audio crop boundaries;
++   final word times always come from MFA.
++4. Keep inserted results fixed and compress neighbouring MFA words within
++   20 ms endpoint movement and 90% duration retention. Propagation consumes
++   gaps and has no fixed neighbour count. Every word keeps its own chunk bounds.
++
++`final_script/adapter.py`, `chinese_adapter.py`, and `multilingual_adapter.py`
++all use this shared implementation. Language adapters select baseline resources;
++they no longer select a separate Qwen-first algorithm. Inputs and V3
++`{text, chunk, words}` outputs remain compatible, with additional `fa_*` audit
++fields and `_item_error` on failed chunks. Timestamps use recording coordinates.
++
++The original FA+MFA command also defaults to hybrid without a new flag:
++
++```bash
++python models/qwen3-fa-mfa/source/qwen3-fa+mfa/process.py \
++  --input chunks.jsonl --output output
++# The sz-fa/src/qwen3-fa+mfa/process.py entry behaves identically.
++```
++
++Both physical chunk WAVs with nonzero recording offsets and whole-recording V3
++audio are supported. Use the Qwen Python environment (soundfile/soxr available);
++MFA runs in its configured CPU environment. Checkpoints/dictionaries remain
++external. Base V3 config uses `sz-fa/models/mfa/bin/python` and inherits language
++resources from `stage_models.align.mfa_by_language`/`mfa_by_dataset`.
++
++V3's native Qwen-only stage wrapper is disabled for these adapters, including
++when an old resources YAML enables it. Recording export reapplies the shared
++boundary policy across inference batches; `align/recordings/*.json` contains
++the final recording-level timestamps and `fa_boundary_repair` audit. Individual
++worker results precede that recording-level reconciliation. Cache identity
++includes the shared hybrid code and all language adapters.
++
++For explicit legacy comparison, the old CLI supports `--fa-policy legacy` and
++V3 can select `final_script/legacy_adapter.py`. Padding/sentence-repair and
++complex-handling options of the old CLI apply to that explicit legacy mode.
++The low-level standalone Qwen component remains available as a component.
++
++See [sz-fa/README.md](../../sz-fa/README.md) for policy details, resource overrides,
++full-recording execution, output files and validation. Resource installers remain
++`scripts/setup_mfa_mandarin.py` and `scripts/setup_mfa_multilingual.py`.
+diff --git a/models/qwen3-fa-mfa/final_script/adapter.py b/models/qwen3-fa-mfa/final_script/adapter.py
+index fea844d..be6cdd5 100644
+--- a/models/qwen3-fa-mfa/final_script/adapter.py
++++ b/models/qwen3-fa-mfa/final_script/adapter.py
+@@ -1,58 +1,30 @@
+-"""Pipeline V3 adapter for the vendored Qwen FA + MFA implementation.
+-
+-The upstream implementation stays under ``models/qwen3-fa-mfa/source``.  This
+-adapter only translates V3 Rover tasks to its row format and translates the
+-repaired rows back to the result shape consumed by V3 finalization.
+-"""
++"""Default V3 FA: MFA baseline, multilingual Qwen replacement, language MFA fallback."""
+ from pathlib import Path
+ import sys
+ import tempfile
+-from types import SimpleNamespace
+-
+-import soundfile as sf
+-
+ from audio_pipeline.common import ROOT
+ 
+-
+-_SOURCE = ROOT / 'models' / 'qwen3-fa-mfa' / 'source'
+-sys.path.insert(0, str(_SOURCE / 'qwen3-fa'))
+-sys.path.insert(1, str(_SOURCE / 'qwen3-fa+mfa'))
+-
+-from core import QwenAligner  # noqa: E402
+-from process import audit  # noqa: E402
+-from repair import SentenceRepair  # noqa: E402
+-from sentences import sentence_spans  # noqa: E402
++sys.path.insert(0, str(ROOT/'sz-fa/src'))
++from hybrid_bridge import METHOD, run_rows
++from process_speeches import normalize_language
+ 
+ 
+ class Adapter:
+-    """One long-lived Qwen aligner with the upstream MFA sentence repair."""
+-
+     def __init__(self, job):
+         self.job = job
+         self.cfg = dict(job.get('settings', {}))
+         self.root = ROOT
+-        self.backend = job.get('backend', 'public')
+         self.device = 'cuda:0' if job.get('device') is not None else 'cpu'
+-        self.aligner = QwenAligner(job['checkpoint'], device=self.device,
+-                                   backend=self.backend,
+-                                   language=self.cfg.get('language', 'English'),
+-                                   tolerance=self.cfg.get('timestamp_tolerance', .08))
+-        self.mfa_python = self._configured_path('mfa_python', 'models/mfa/bin/python')
+-        self.dictionary = self._configured_path(
+-            'dictionary', 'models/mfa-english/dictionary/english_us_arpa.dict')
+-        self.acoustic_model = self._configured_path(
+-            'acoustic_model', 'models/mfa-english/english_us_arpa.zip')
++        self.mfa_python = self._configured_path('mfa_python', 'sz-fa/models/mfa/bin/python')
++        self.dictionary = self._configured_path('dictionary', 'models/mfa-english/dictionary/english_us_arpa.dict')
++        self.acoustic_model = self._configured_path('acoustic_model', 'models/mfa-english/english_us_arpa.zip')
+         self.mfa_jobs = int(job.get('mfa_jobs', 8))
+         self.mfa_timeout = int(job.get('mfa_timeout', 1800))
+-        self.padding = float(job.get('padding', .35))
+-        for path in (self.mfa_python, self.dictionary, self.acoustic_model):
+-            if not path.exists():
+-                raise FileNotFoundError('Missing MFA dependency: ' + str(path))
++        self.metrics = dict(fa_method=METHOD)
+ 
+     def _configured_path(self, name, default):
+-        value = self.job.get(name, default)
+-        path = Path(value)
+-        return (path if path.is_absolute() else self.root / path).resolve()
++        path = Path(self.job.get(name, default))
++        return (path if path.is_absolute() else self.root/path).resolve()
+ 
+     @staticmethod
+     def _row(item):
+@@ -60,167 +32,57 @@ class Adapter:
+         audio = chunk.get('audio_path') or chunk.get('path')
+         if not audio:
+             raise ValueError('Alignment chunk has no audio path')
+-        start = float(chunk.get('start', 0.0))
+-        end = float(chunk.get('end', start + chunk.get('duration', 0.0)))
++        start = float(chunk.get('start', 0.))
++        end = float(chunk.get('end', start+chunk.get('duration', 0.)))
+         return dict(id=item['id'], audio=str(Path(audio).resolve()), text=item['text'],
+-                    duration=float(chunk.get('duration', end - start)),
+-                    chunk_start=start, chunk_end=end,
+-                    audio_start_sample=chunk.get('audio_start_sample'),
+-                    audio_end_sample=chunk.get('audio_end_sample'),
+-                    recording_id=chunk.get('recording_id'), channel=chunk.get('channel'),
+-                    language=item.get('language'))
+-
+-    @staticmethod
+-    def _chunk_audio(row, directory):
+-        """Return an audio path whose duration matches the alignment chunk.
+-
+-        V3 manifests may point at a full enhanced recording while carrying the
+-        chunk's sample bounds separately. Qwen alignment operates on the audio
+-        path it receives, so pass it an actual chunk-sized file.
+-        """
+-        source = Path(row['audio'])
+-        info = sf.info(source)
+-        expected = float(row['duration'])
+-        if abs(float(info.duration) - expected) <= 0.08:
+-            return row
+-
+-        start = row.get('audio_start_sample')
+-        end = row.get('audio_end_sample')
+-        if start is None:
+-            start = round(float(row['chunk_start']) * info.samplerate)
+-        if end is None:
+-            end = round(float(row['chunk_end']) * info.samplerate)
+-        start, end = int(start), int(end)
+-        if not (0 <= start < end <= info.frames):
+-            raise ValueError(
+-                f"Invalid audio bounds for {row['id']}: {start}:{end} "
+-                f"of {info.frames} frames")
+-
+-        audio, rate = sf.read(source, start=start, stop=end,
+-                              dtype='float32', always_2d=True)
+-        actual = len(audio) / rate
+-        if abs(actual - expected) > 0.08:
+-            raise ValueError(
+-                f"Audio duration mismatch for {row['id']}: "
+-                f"slice={actual:.3f}s metadata={expected:.3f}s")
+-        target = Path(directory) / f"{row['id']}.wav"
+-        sf.write(target, audio, rate, subtype='PCM_16')
+-        prepared = dict(row, audio=str(target), duration=actual)
+-        return prepared
+-
+-    def _prediction(self, item, row, words, language):
+-        # Qwen3-ASR releases have returned both structured mapping objects and
+-        # tuple-like ``(text, start, end)`` items from the public align call.
+-        # Normalize both forms at the adapter boundary so the V3 worker always
+-        # receives the documented word dictionaries.
+-        normalized = []
+-        for word in words:
+-            if isinstance(word, dict):
+-                normalized.append(self._word_mapping(word))
+-            elif hasattr(word, 'text') and hasattr(word, 'start_time'):
+-                normalized.append(dict(text=word.text,
+-                                       start=float(word.start_time),
+-                                       end=float(getattr(word, 'end_time'))))
+-            elif isinstance(word, (tuple, list)):
+-                # Some qwen-asr builds expose a one-element list or a list of
+-                # small mapping fragments instead of one mapping object.
+-                if len(word) == 1:
+-                    normalized.append(self._word_mapping(word[0]))
+-                elif all(isinstance(part, dict) for part in word):
+-                    merged = {}
+-                    for part in word:
+-                        merged.update(part)
+-                    normalized.append(self._word_mapping(merged))
+-                elif len(word) >= 3:
+-                    text = next((part for part in word if isinstance(part, str)), '')
+-                    numbers = [part for part in word if isinstance(part, (int, float))]
+-                    mappings = [part for part in word if isinstance(part, dict)]
+-                    merged = {}
+-                    for part in mappings:
+-                        merged.update(part)
+-                    if text and 'text' not in merged:
+-                        merged['text'] = text
+-                    if len(numbers) >= 2:
+-                        merged.setdefault('start', numbers[-2]); merged.setdefault('end', numbers[-1])
+-                    normalized.append(self._word_mapping(merged))
+-                else:
+-                    raise TypeError(f'Unsupported Qwen alignment word type: {type(word).__name__}')
+-            else:
+-                raise TypeError(f'Unsupported Qwen alignment word type: {type(word).__name__}')
+-        value = dict(row, words=normalized, language=language,
+-                     sentences=sentence_spans(row['text'], language,
+-                                              self.aligner.model.aligner_processor))
+-        value['audio'] = row['audio']
+-        value['source_audio'] = row['audio']
+-        return value
+-
+-    @staticmethod
+-    def _word_mapping(word):
+-        if not isinstance(word, dict):
+-            raise TypeError(f'Unsupported Qwen alignment word value: {type(word).__name__}')
+-        text = word.get('text', word.get('word', ''))
+-        start = word.get('start', word.get('start_time'))
+-        end = word.get('end', word.get('end_time'))
+-        if start is None or end is None:
+-            raise TypeError('Qwen alignment word has no start/end timestamps')
+-        return dict(text=str(text), start=float(start), end=float(end))
+-
+-    def _repair(self, predictions):
+-        audit(predictions)
+-        if not any(row.get('issues') or row.get('error') for row in predictions):
+-            return
+-        with tempfile.TemporaryDirectory(prefix='qwen3-fa-mfa-',
+-                                          dir=tempfile.gettempdir()) as directory:
+-            args = SimpleNamespace(output=Path(directory), padding=self.padding,
+-                                   mfa_python=self.mfa_python,
+-                                   dictionary=self.dictionary,
+-                                   acoustic_model=self.acoustic_model,
+-                                   mfa_jobs=self.mfa_jobs,
+-                                   mfa_timeout=self.mfa_timeout,
+-                                   mfa_language=getattr(self, 'mfa_language', None),
+-                                   mfa_no_tokenization=getattr(self, 'mfa_no_tokenization', False),
+-                                   text_normalizer=getattr(self, 'mfa_text_normalizer', None))
+-            SentenceRepair(args, self.aligner).repair(predictions)
+-
+-    @staticmethod
+-    def _v3_result(item, prediction):
+-        words = []
+-        for word in prediction.get('words', []):
+-            words.append({key: word[key] for key in ('text', 'start', 'end')})
+-        value = dict(text=item['text'], chunk=item['chunk'], words=words)
+-        if prediction.get('language'):
+-            value['language'] = prediction['language']
+-        if not item['text'].strip():
+-            value['empty_transcript'] = True
+-        return value
++            duration=end-start, chunk_start=start, chunk_end=end,
++            audio_start_sample=chunk.get('audio_start_sample'), audio_end_sample=chunk.get('audio_end_sample'),
++            recording_id=chunk.get('recording_id'), channel=int(chunk.get('channel') or 0),
++            language=item.get('language'), language_evidence=item.get('language_evidence') or
++                [h.get('language') for h in (item.get('hypotheses') or []) if h])
+ 
+     def process(self, item):
+         return self.process_batch([item])[0]
+ 
+     def process_batch(self, items):
+-        rows = [self._row(item) for item in items]
+-        # Keep chunk files alive through MFA repair, which re-reads row['audio'].
+-        with tempfile.TemporaryDirectory(prefix='qwen3-fa-chunks-') as directory:
+-            rows = [self._chunk_audio(row, directory) for row in rows]
+-            predictions = [None] * len(items)
+-            active = [(index, item, row) for index, (item, row) in enumerate(zip(items, rows))
+-                      if item['text'].strip()]
+-            if active:
+-                values = self.aligner.batch([row for _, _, row in active], strict=False)
+-                for ((words, language), _aligned_row), (index, item, row) in zip(values, active):
+-                    predictions[index] = self._prediction(item, row, words, language)
+-            for index, (item, row) in enumerate(zip(items, rows)):
+-                if predictions[index] is None:
+-                    predictions[index] = dict(row, words=[], language=item.get('language'),
+-                                              sentences=[])
+-            self._repair(predictions)
+-            return [self._v3_result(item, prediction)
+-                    for item, prediction in zip(items, predictions)]
++        if not items:
++            return []
++        declared = normalize_language(self.cfg.get('language', 'English'))
++        code = declared or normalize_language(self.job.get('mfa_language')) or 'en'
++        overrides = {}
++        if code and code != 'unknown':
++            overrides[code] = dict(dictionary=str(self.dictionary), acoustic_model=str(self.acoustic_model))
++        rows = [self._row(i) for i in items]
++        for row in rows:
++            # Han-only Japanese and ASCII Vietnamese require the dataset hint.
++            if not row.get('language') and declared in ('ja', 'vi'):
++                row['language'] = declared
++        with tempfile.TemporaryDirectory(prefix='hybrid-fa-v3-') as directory:
++            predictions = run_rows(rows, Path(directory),
++                checkpoint=self.job['checkpoint'], mfa_python=self.mfa_python,
++                device=self.device, backend=self.job.get('backend', 'public'), batch_size=int(self.cfg.get('batch_size', 4)),
++                mfa_jobs=self.mfa_jobs, mfa_timeout=self.mfa_timeout, resource_overrides=overrides)
++        values = []
++        for item, prediction in zip(items, predictions):
++            value = dict(text=item['text'], chunk=item['chunk'], words=prediction['words'],
++                fa_method=METHOD, fa_backend=prediction['backend'],
++                fa_original_words=prediction.get('original_words', prediction['words']),
++                fa_issues=prediction.get('issues', []),
++                fa_language_subchunks=prediction.get('language_subchunks', []),
++                fa_estimated_audio_partition=prediction.get('estimated_audio_partition', False))
++            if prediction.get('error') or prediction.get('issues'):
++                value['_item_error'] = prediction.get('error') or 'Invalid hybrid FA word timestamps'
++            if not item['text'].strip():
++                value['empty_transcript'] = True
++            if prediction.get('languages'):
++                value['languages'] = prediction['languages']
++                value['language'] = prediction['languages'][0] if len(prediction['languages']) == 1 else 'auto'
++                value['language_evidence'] = prediction['languages']
++            values.append(value)
++        return values
+ 
+     def close(self):
+-        """Release references before the worker exits."""
+-        self.aligner = None
++        pass
+ 
+     def close_job(self):
+-        """Keep the aligner resident between persistent-worker bundles."""
+-        return None
++        pass
+diff --git a/models/qwen3-fa-mfa/final_script/chinese_adapter.py b/models/qwen3-fa-mfa/final_script/chinese_adapter.py
+index a1e756d..4f74bf4 100644
+--- a/models/qwen3-fa-mfa/final_script/chinese_adapter.py
++++ b/models/qwen3-fa-mfa/final_script/chinese_adapter.py
+@@ -1,10 +1,4 @@
+-"""Mandarin Qwen FA + official Montreal Forced Aligner repair adapter.
+-
+-The normal V3 alignment adapter uses Qwen for the primary word timestamps and
+-invokes MFA only for invalid sentences.  This adapter keeps that behavior but
+-selects the official Mandarin MFA resources and writes Hanzi lab text in the
+-form expected by ``mandarin_mfa``/``mandarin_china_mfa``.
+-"""
++"""Mandarin resource selection for the default MFA-first hybrid adapter."""
+ from importlib.util import module_from_spec, spec_from_file_location
+ from pathlib import Path
+ import unicodedata
+@@ -31,7 +25,7 @@ def normalize_mandarin_lab(text):
+ 
+ 
+ class Adapter(_BASE.Adapter):
+-    """V3 adapter locked to Chinese Qwen alignment and Mandarin MFA repair."""
++    """V3 MFA-first adapter with official Mandarin baseline resources."""
+ 
+     def __init__(self, job):
+         language = str(job.get('settings', {}).get('language', 'Chinese'))
+diff --git a/models/qwen3-fa-mfa/final_script/multilingual_adapter.py b/models/qwen3-fa-mfa/final_script/multilingual_adapter.py
+index e7c2c05..246903a 100644
+--- a/models/qwen3-fa-mfa/final_script/multilingual_adapter.py
++++ b/models/qwen3-fa-mfa/final_script/multilingual_adapter.py
+@@ -1,10 +1,4 @@
+-"""Qwen forced alignment with official MFA resources for Asian languages.
+-
+-The Qwen aligner already supports Japanese, Korean, Thai, and Vietnamese.  A
+-language-specific MFA dictionary/acoustic-model pair is needed only for the
+-sentence repair fallback.  This adapter keeps the normal Qwen/MFA flow and
+-normalizes the lab text to the orthography expected by the selected MFA model.
+-"""
++"""Asian language resource selection for the default MFA-first hybrid adapter."""
+ from importlib.util import module_from_spec, spec_from_file_location
+ from pathlib import Path
+ import re
+diff --git a/models/qwen3-fa-mfa/source/qwen3-fa+mfa/process.py b/models/qwen3-fa-mfa/source/qwen3-fa+mfa/process.py
+index dadc68b..7c35204 100644
+--- a/models/qwen3-fa-mfa/source/qwen3-fa+mfa/process.py
++++ b/models/qwen3-fa-mfa/source/qwen3-fa+mfa/process.py
+@@ -1,22 +1,29 @@
+-"""Run Qwen on GPU, then repair complete zero-duration sentences with MFA."""
++"""Original FA+MFA CLI, defaulting to the shared MFA-first hybrid patch."""
+ from pathlib import Path
+ import sys
+ 
+-ROOT = Path(__file__).resolve().parents[2]
+-sys.path.insert(0, str(ROOT/'src/qwen3-fa'))
++ROOT = Path(__file__).resolve().parents[4]
++sys.path.insert(0, str(ROOT/'sz-fa/src'))
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'qwen3-fa'))
+ from process import parser, run
+-from repair import SentenceRepair
+ 
+ 
+ def main():
+     p = parser()
+-    p.add_argument('--mfa-python', type=Path, default=ROOT/'models/mfa/bin/python')
++    p.add_argument('--fa-policy', choices=['hybrid', 'legacy'], default='hybrid')
++    p.set_defaults(checkpoint=ROOT/'sz-fa/models/qwen3-forced-aligner/checkpoints')
++    p.add_argument('--mfa-python', type=Path, default=ROOT/'sz-fa/models/mfa/bin/python')
+     p.add_argument('--dictionary', type=Path, default=ROOT/'models/mfa-english/dictionary/english_us_arpa.dict')
+     p.add_argument('--acoustic-model', type=Path, default=ROOT/'models/mfa-english/english_us_arpa.zip')
+     p.add_argument('--mfa-jobs', type=int, default=8)
+     p.add_argument('--mfa-timeout', type=int, default=1800)
+     p.add_argument('--padding', type=float, default=0.35)
+     args = p.parse_args()
++    if args.fa_policy == 'hybrid':
++        from hybrid_bridge import cli_run
++        cli_run(args)
++        return
++    from repair import SentenceRepair
+     for path in [args.mfa_python, args.dictionary, args.acoustic_model]:
+         if not path.exists():
+             p.error('Missing MFA dependency: '+str(path))
+diff --git a/pipeline/audio_pipeline/finalization.py b/pipeline/audio_pipeline/finalization.py
+index a69d343..701e1f8 100644
+--- a/pipeline/audio_pipeline/finalization.py
++++ b/pipeline/audio_pipeline/finalization.py
+@@ -28,8 +28,14 @@ def export_recordings(assembled,directory,check,write=atomic,workers=1,expected_
+         key,values=pair
+         check(force=True)
+         values=sorted(values,key=lambda v:v['chunk']['start_sample'])
++        from .hybrid_finalization import reconcile
++        values,fa_boundaries=reconcile(values)
+         output=dict(recording_channel=key,text=' '.join(v['text'] for v in values),
+                     chunks=values,words=[w for v in values for w in v.get('words',[])])
++        if fa_boundaries is not None:
++            output['fa_boundary_repair']=fa_boundaries
++            output['fa_method']=fa_boundaries['method']
++            output['alignment_status']='needs_review' if fa_boundaries['failed_chunks'] else 'aligned'
+         if expected_chunks is not None:
+             expected=expected_chunks.get(key,set())
+             actual={v['chunk']['id'] for v in values}
+diff --git a/pipeline/audio_pipeline/planning.py b/pipeline/audio_pipeline/planning.py
+index aa79e3a..5a19692 100644
+--- a/pipeline/audio_pipeline/planning.py
++++ b/pipeline/audio_pipeline/planning.py
+@@ -125,7 +125,9 @@ def descriptor(stage,cfg,args):
+         'enhance':[BASE/'models/deepfilternet3/final_script/preparation.py',BASE/'models/deepfilternet3/final_script/feature_preparation.py',BASE/'models/deepfilternet3/final_script/recurrent.py',BASE/'models/deepfilternet3/DeepFilterNet/df',BASE/'pipeline/audio_pipeline/staging.py'],
+         'vad':[BASE/'vendor/vad_common.py',BASE/'pipeline/audio_pipeline/vad_preparation.py',BASE/'vendor/fireredvad/core/detect_model.py'],
+         'dnsmos':[BASE/'models/dnsmos/scripts/test_dnsmos.py'],
+-        'align':[BASE/'vendor/qwen_asr/inference/assets/korean_dict_jieba.dict'],
++        'align':[BASE/'vendor/qwen_asr/inference/assets/korean_dict_jieba.dict',
++                 BASE/'sz-fa/src', BASE/'models/qwen3-fa-mfa/final_script',
++                 BASE/'pipeline/audio_pipeline/hybrid_finalization.py'],
+         'funasr':[BASE/'models/funasr/scripts/backend.py',BASE/'models/funasr/final_script/encoder_batching.py',BASE/'pipeline/audio_pipeline/asr_completion.py',BASE/'models/funasr/source/funasr'],
+         'fireredasr':[BASE/'models/firered-asr2/final_script/backend.py',BASE/'pipeline/audio_pipeline/asr_completion.py',BASE/'models/firered-asr2/scripts/FireRedASR2S/fireredasr2s'],
+         'rover':[BASE/'models/roverfusion/fuse.py']}.get(spec['model'],[])
+diff --git a/pipeline/audio_pipeline/stage_pipelines.py b/pipeline/audio_pipeline/stage_pipelines.py
+index 014893e..8010dd9 100644
+--- a/pipeline/audio_pipeline/stage_pipelines.py
++++ b/pipeline/audio_pipeline/stage_pipelines.py
+@@ -248,6 +248,11 @@ def settings_for(job):
+ 
+ 
+ def enabled(job):
++    # The native wrapper calls Qwen directly and bypasses MFA-first routing.
++    module=str(job.get('module','')).replace('\\','/')
++    if (job.get('model')=='align' and 'qwen3-fa-mfa/final_script/' in module
++            and not module.endswith('/legacy_adapter.py')):
++        return False
+     if not settings_for(job).get('enabled',False):return False
+     model=job.get('model')
+     if model in ('qwen3_asr','fireredasr'):return job['settings'].get('engine')=='vllm'
+diff --git a/sz-fa/README.md b/sz-fa/README.md
+index fed72bf..81fd23f 100644
+--- a/sz-fa/README.md
++++ b/sz-fa/README.md
+@@ -1,28 +1,62 @@
+-# Speech-routed FA pipeline
++# MFA-first chunk FA pipeline
+ 
+-`run_fa_pipeline.py` 先运行上游 V3 的 ingest、DNSMOS、VAD、enhance、ASR1、ASR2、disagreement、ASR3、ROVER，再使用 `Mapping_with_rover/*_with_rover_manifest.json` 将两个 speaker 的 ROVER chunks 合并到一个 speech archive。每个 chunk 保留语言证据，speech 统一路由：单语言 speech 进入纯 MFA，混合语言 speech 进入 Qwen FA。
++`run_fa_pipeline.py` 保留上游 ingest → DNSMOS → VAD → enhance → ASR → ROVER，并将两个 speaker 的 chunks 组织到 speech archive。FA 现在按 chunk 处理：
+ 
+-纯 MFA 的核心代码来自 `src/run_recordings_mfa.py` 和 `src/mfa/process.py`，运行在 CPU。只有混合语言 speech 才调用 `src/qwen3-fa/process.py`；checkpoint 可用默认集群路径，也可显式覆盖。
++1. 所有 chunk 先调用 MFA，按文本脚本和语言证据选择对应语言模型；多语言 chunk 的基线使用主语言。
++2. 只有单个 chunk 包含多种语言时才调用 Qwen FA，结果替换该 chunk 的 MFA 基线。不同单语言 chunk 组成的多语言 speech 不会整体进入 Qwen。
++3. Qwen 返回任意零时长词时，使用 Qwen 的词序列和时间锚点，将整个 chunk 划分为连续的语言子 chunk，各自使用对应的 MFA 字典、声学模型及语言预分词，再合回原 chunk。若锚点重合、倒序或非有限，导致无法得到正时长语言子段，则按各连续语言段的字母/数字字符数比例重新分配整个 chunk 的音频裁剪范围，继续调用对应语言 MFA。此时记录 `language_partition_method=text_weighted_after_invalid_qwen_anchors`、`estimated_audio_partition=true`；这是估计的裁音频边界，最终词时间仍完全由 MFA 产生，不直接补写 Qwen 词时间。父 chunk 无效或缺失语言资源仍明确失败。
++4. 插入结果保持固定；相邻 MFA 正常词按需传播压缩。每个端点相对原始 MFA 时间戳最多移动 20 ms，每词至少保留原时长的 90%；先缩短接触端点，再平移另一端点，已有空隙优先吸收位移。无固定邻词数量，并同时满足各词自己的音频 chunk 边界。超过约束则保留审计记录并标记失败，不强行拼接。
++
++`src/hybrid_policy.py` 实现语言子 chunk 和边界约束；`src/run_hybrid_fa.py` 调用现有 MFA/Qwen 后端。MFA 在独立 CPU 子进程中运行；使用绝对工作目录避免中间软链接失效，并在 Linux 使用 fork 进程模式。中文按汉字、日语用 nagisa 预分词，MFA 使用预分好的文本，避免依赖 MFA 环境内缺失的 spaCy 模型。Qwen 按需加载，使用裁剪后的单声道音频；所有最终时间戳均为源录音坐标。
++
++原有 `src/qwen3-fa+mfa/process.py --input ... --output ...`、仓库 `models/qwen3-fa-mfa/source/qwen3-fa+mfa/process.py` 和 V3 的三个语言 adapter 现在均默认调用同一份混合实现，不需添加开关。兼容桥 `src/hybrid_bridge.py` 保留旧输入及导出格式，并支持带录音偏移的物理裁剪 WAV。旧 CLI 仅在显式 `--fa-policy legacy` 时使用原 Qwen-first 修句逻辑；V3 对照入口为 `legacy_adapter.py`。V3 录音导出会再次检查跨批次边界，最终时间戳以 `align/recordings/*.json` 为准。
+ 
+ ```bash
+-python3 run_fa_pipeline.py --output-root runs/oto141_speech_routed_fa \
+-  --mapping /hbt_share02/202610/ob/ob_ppl_env_data/dataset/mapping_final/Mapping_with_rover/oto_141_with_rover_manifest.json
++python3 run_fa_pipeline.py --output-root runs/example \
++  --mapping /path/to/with_rover_manifest.json \
++  --gpus 2 --qwen-device cuda:0 --qwen-batch-size 2 --mfa-jobs 8
++
++# 对已准备好的 ROVER recordings 独立运行 FA：
++CUDA_VISIBLE_DEVICES=2 PYTHONPATH=../vendor /path/to/qwen-python \
++  src/run_hybrid_fa.py --recordings /path/to/recordings --output runs/hybrid \
++  --mfa-jobs 8 --mfa-batch-size 5000 --batch-size 2
++
++# 直接处理 modified_chunks/per_dataset/*.jsonl，使用 modified_text：
++CUDA_VISIBLE_DEVICES=2 PYTHONPATH=../vendor /path/to/qwen-python \
++  src/run_hybrid_fa.py --modified-chunks /path/to/modified_chunks \
++  --output runs/modified_hybrid --mfa-jobs 8 --mfa-batch-size 5000 --batch-size 2
++
++PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
++```
++
++MFA 资源默认从仓库 `models/mfa-<language>/` 读取（可用 `--model-root` 覆盖）；英语、普通话、日语、韩语、泰语、越南语资源名称见 `RESOURCE_NAMES`。其他语言或缺失模型会记录明确错误，不回退到英语。MFA 环境可用 `--mfa-python` 指定；Qwen Python 环境需要 `soundfile`、`soxr`、`torch` 和仓库 vendor 中的 `qwen_asr`。
++
++输出：
++
++- `baseline_mfa/`：所有 chunk 的 MFA 基线，按语言及批次缓存；输入或 MFA 配置改变时拒绝复用。
++- `fallback_mfa/`：Qwen 零时长触发的语言子 chunk MFA 结果。
++- `raw_qwen_predictions.jsonl`：替换前的原始 Qwen 结果（源录音时间坐标）。
++- `alignment_predictions.jsonl`、`batch_results/*.jsonl.gz`：最终 chunk 结果，包括 backend、回退信息、问题和失败原因。
++- `boundary_repairs.json`：边界压缩及不可行情况的审计。
++- `input_inventory.json`、`summary.json`：输入检查、语言/后端计数、失败、零时长、OOV、分阶段耗时和 RTF。RTF 为 FA 阶段墙钟秒数 / 输入 chunk 音频秒数，包含模型加载与裁剪，不包含输入目录扫描；共享 GPU 的竞争时间包含在墙钟耗时内。
++- 主流水线继续输出 `speech_fa_reconciled/`、`fa_data/`、`fa_anomalies/`、`fa_report.json`。多语言本身不作为异常，实际对齐失败和时间戳问题仍进入异常记录。
++
++modified_chunks 模式只处理清单内的 chunk，并检查清单内同录音、同声道的相邻结果；不改写原始数据，也不推断未列出 chunk 的词时间戳。
++
++结果与速度审计（同时验证端点预算、90% 时长、插入时间戳不变及语言子 chunk 后端）：
++
++```bash
++python3 src/benchmark_hybrid_fa.py --output runs/modified_hybrid --physical-gpu 2
++```
++
++输出 `benchmark_report.json`、`dataset_results.csv` 和 `validation_failures.jsonl`。对齐模型失败与约束验证失败分开计数；可用 `--source-inventory` 提供原始预检查的 `input_inventory.json`，另报包含预检查的 RTF。
++
++CPU 批次可用 `--mfa-batch-workers 2` 并发，总 MFA job 数为该值乘以 `--mfa-jobs`。已完成的批次会按输入与模型配置校验后复用；中断的 gzip 输出会隔离后重跑。`--input-manifest` 可复用经过音频检查的输入；仅在基线阶段中断后续跑时，可用 `--previous-baseline-seconds` 传入前次已用时间，将其计入累计 FA 耗时和 RTF。
++
++可通过 `--mfa-resource-config /path/to/resources.json` 为其他语言提供匹配的字典和声学模型；主流水线也支持同名参数。相对路径以配置文件目录为基准，例如：
+ 
+-# 需要执行混合语言 speech 的 Qwen FA 时追加：
+-python3 run_fa_pipeline.py ... \
+-  --qwen-checkpoint /path/to/Qwen3-ForcedAligner \
+-  --qwen-device cuda:0
++```json
++{"hi": {"dictionary": "hindi.dict", "acoustic_model": "hindi.zip"}}
+ ```
+ 
+-输出包括：
+-
+-- `speech_fa/speech_archive.json`：一个 speech 一个 JSON 记录，包含两个 speaker 的 chunk 列表；
+-- `speech_fa/route_inputs/mfa_recordings/`：纯语言 speech 的 MFA 输入；
+-- `speech_fa/route_inputs/qwen_fa_input.jsonl`：混合语言 speech 的 Qwen FA 输入及精确 chunk WAV；
+-- `pure_mfa/`、`qwen_fa/`：两条 FA 结果；
+-- `speech_fa_reconciled/background_audio.json`：有 ASR 文本但 MFA/Qwen FA 对齐失败的 chunk；这些 chunk 同时从保留 speech archive 删除；
+-- `speech_fa_reconciled/failure_speeches.json`：没有 ASR 文本且 FA 失败的完整 speech；不进入保留 FA JSON；
+-- `fa_data/`：通过异常筛选的 clean speech JSON；
+-- `fa_anomalies/`：异常 speech 的完整 JSON，不进入 `fa_data/`，并附 `anomaly_summary.json`；当前筛选包括 FA 对齐错误、`fa_failure_speech`、`only_one_speaker_dialogue`、乱码和 0 时长字；混合语言路由本身不算异常；
+-- `messy_code_rerun.json`：乱码 chunk 先重跑、仍乱码时整 speech 重跑的可执行计划；
+-- `fa_report.json`：speech 路由、MFA background reconciliation 和 Qwen 0 时长字/块/speech 统计。
++该参数不安装或生成模型。未配置的语言继续使用内置资源表；资源缺失时明确记录失败。
+diff --git a/sz-fa/run_fa_pipeline.py b/sz-fa/run_fa_pipeline.py
+index 0ad4426..6ecef9e 100755
+--- a/sz-fa/run_fa_pipeline.py
++++ b/sz-fa/run_fa_pipeline.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Run V3 upstream stages followed by speech-routed MFA/Qwen FA."""
++"""Run V3 upstream stages followed by MFA-first chunk-level Qwen replacement."""
+ import argparse, hashlib, json, os, subprocess, sys, time
+ from pathlib import Path
+ ROOT=Path(__file__).resolve().parent
+@@ -27,9 +27,9 @@ def reports(root,dataset):
+    out[x.get('stage',p.stem.replace('-report',''))]=x
+  return [out[x] for x in STAGES if x in out]
+ def main():
+- p=argparse.ArgumentParser(); p.add_argument('--dataset',default='oto_141'); p.add_argument('--output-root',type=Path,default=ROOT/'runs'/'oto141_speech_routed_fa'); p.add_argument('--skip-upstream',action='store_true'); p.add_argument('--mfa-jobs',type=int,default=32); p.add_argument('--mfa-timeout',type=int,default=14400); p.add_argument('--gpus',default='0,1,2,3'); p.add_argument('--resources',type=Path,default=PARENT/'config/resources.v3.oto104_magiczh.yaml'); p.add_argument('--mapping',type=Path,default=Path('/hbt_share02/202610/ob/ob_ppl_env_data/dataset/mapping_final/Mapping_with_rover/oto_141_with_rover_manifest.json')); p.add_argument('--english-backchannel-map',type=Path,default=PARENT/'mapping_flexible_v2.json'); p.add_argument('--qwen-checkpoint',type=Path,default=PARENT/'models/qwen3-asr/checkpoints/Qwen3-ForcedAligner-0.6B'); p.add_argument('--qwen-python',type=Path,default=QWEN_PYTHON_DEFAULT); p.add_argument('--qwen-device',default='cuda:0'); p.add_argument('--qwen-batch-size',type=int,default=4); p.add_argument('--asr-rerun-checkpoint',type=Path,default=PARENT/'models/qwen3-asr/checkpoints/Qwen3-ASR-1.7B'); p.add_argument('--asr-rerun-python',type=Path,default=QWEN_PYTHON_DEFAULT); p.add_argument('--skip-messy-rerun',action='store_true'); a=p.parse_args()
++ p=argparse.ArgumentParser(); p.add_argument('--dataset',default='oto_141'); p.add_argument('--output-root',type=Path,default=ROOT/'runs'/'oto141_speech_routed_fa'); p.add_argument('--skip-upstream',action='store_true'); p.add_argument('--mfa-jobs',type=int,default=32); p.add_argument('--mfa-timeout',type=int,default=14400); p.add_argument('--mfa-resource-config',type=Path); p.add_argument('--gpus',default='0,1,2,3'); p.add_argument('--resources',type=Path,default=PARENT/'config/resources.v3.oto104_magiczh.yaml'); p.add_argument('--mapping',type=Path,default=Path('/hbt_share02/202610/ob/ob_ppl_env_data/dataset/mapping_final/Mapping_with_rover/oto_141_with_rover_manifest.json')); p.add_argument('--english-backchannel-map',type=Path,default=PARENT/'mapping_flexible_v2.json'); p.add_argument('--qwen-checkpoint',type=Path,default=ROOT/'models/qwen3-forced-aligner/checkpoints'); p.add_argument('--qwen-python',type=Path,default=QWEN_PYTHON_DEFAULT); p.add_argument('--qwen-device',default='cuda:0'); p.add_argument('--qwen-batch-size',type=int,default=4); p.add_argument('--asr-rerun-checkpoint',type=Path,default=PARENT/'models/qwen3-asr/checkpoints/Qwen3-ASR-1.7B'); p.add_argument('--asr-rerun-python',type=Path,default=QWEN_PYTHON_DEFAULT); p.add_argument('--skip-messy-rerun',action='store_true'); p.add_argument('--pipeline-config',type=Path,default=PARENT/'config/pipeline.v3.oto104_magiczh.yaml'); p.add_argument('--datasets',type=Path,default=PARENT/'config/datasets.v3.oto104_magiczh.local.yaml'); a=p.parse_args()
+  output=a.output_root.resolve(); output.mkdir(parents=True,exist_ok=True); started=time.perf_counter(); env=dict(os.environ,CUDA_VISIBLE_DEVICES='',TOKENIZERS_PARALLELISM='false'); commands=[]; timings={}
+- upstream=[PIPELINE_PYTHON,PARENT/'run.py',*STAGES,'--dataset',a.dataset,'--config',PARENT/'config/pipeline.v3.oto104_magiczh.yaml','--resources',a.resources,'--datasets',PARENT/'config/datasets.v3.oto104_magiczh.local.yaml','--output-root',output/'upstream_output','--gpus',a.gpus,'--no-cache','--resume-validation','full']; commands.append([str(x) for x in upstream])
++ upstream=[PIPELINE_PYTHON,PARENT/'run.py',*STAGES,'--dataset',a.dataset,'--config',a.pipeline_config,'--resources',a.resources,'--datasets',a.datasets,'--output-root',output/'upstream_output','--gpus',a.gpus,'--no-cache','--resume-validation','full']; commands.append([str(x) for x in upstream])
+  if not a.skip_upstream:
+   code,sec=logged(upstream,output/'upstream_pipeline.log',env); timings['upstream_seconds']=sec
+   if code: raise SystemExit(f'upstream pipeline failed with exit code {code}')
+@@ -50,18 +50,13 @@ def main():
+   if code: raise SystemExit(f'speech archive rebuild after messy rerun failed with exit code {code}')
+  speech_archive= speech_output/'speech_archive.json'
+  route_dir=speech_output/'route_inputs'
+- pure=output/'pure_mfa'; mfa_inputs=list((route_dir/'mfa_recordings').glob('*.json'))
+- if mfa_inputs:
+-  cmd=[PIPELINE_PYTHON,ROOT/'src/run_recordings_mfa.py','--recordings',route_dir/'mfa_recordings','--output',pure,'--mfa-jobs',str(a.mfa_jobs),'--mfa-python',MFA_PYTHON,'--mfa-timeout',str(a.mfa_timeout)]; commands.append([str(x) for x in cmd]); code,sec=logged(cmd,output/'pure_mfa.log',env); timings['pure_mfa_seconds']=sec
+-  if code: raise SystemExit(f'pure MFA failed with exit code {code}; see {output}/pure_mfa.log')
+- else:
+-  pure.mkdir(parents=True,exist_ok=True); dump(pure/'summary.json',dict(method='mfa',device='cpu',complete=True,totals=dict(chunks=0,words=0,failed_chunks=0)))
++ pure=output/'pure_mfa'
++ cmd=[a.qwen_python,ROOT/'src/run_hybrid_fa.py','--recordings',route_dir/'mfa_recordings','--output',pure,'--mfa-jobs',str(a.mfa_jobs),'--mfa-python',MFA_PYTHON,'--mfa-timeout',str(a.mfa_timeout),'--checkpoint',a.qwen_checkpoint,'--device',a.qwen_device,'--batch-size',str(a.qwen_batch_size)]
++ if a.mfa_resource_config: cmd.extend(['--mfa-resource-config',a.mfa_resource_config])
++ commands.append([str(x) for x in cmd]); code,sec=logged(cmd,output/'pure_mfa.log',dict(env,CUDA_VISIBLE_DEVICES=a.gpus, PYTHONPATH=str(PARENT/'vendor')+os.pathsep+env.get('PYTHONPATH',''))); timings['hybrid_fa_seconds']=sec
++ if code: raise SystemExit(f'hybrid FA failed with exit code {code}; see {output}/pure_mfa.log')
+  qwen=None
+- qwen_input=route_dir/'qwen_fa_input.jsonl'
+- if a.qwen_checkpoint and qwen_input.stat().st_size:
+-  qwen=output/'qwen_fa'; qcmd=[a.qwen_python,ROOT/'src/qwen3-fa/process.py','--input',qwen_input,'--output',qwen,'--checkpoint',a.qwen_checkpoint,'--device',a.qwen_device,'--batch-size',str(a.qwen_batch_size),'--export-unit','both']; commands.append([str(x) for x in qcmd]); qwen_env=dict(env, CUDA_VISIBLE_DEVICES=a.gpus); code,sec=logged(qcmd,output/'qwen_fa.log',qwen_env); timings['qwen_fa_seconds']=sec
+-  if code: raise SystemExit(f'qwen FA failed with exit code {code}; see {output}/qwen_fa.log')
+- qwen_predictions = qwen/'alignment_predictions.jsonl' if qwen else None
++ qwen_predictions=None
+  reconciled=output/'speech_fa_reconciled'; rec_cmd=[PIPELINE_PYTHON,ROOT/'src/reconcile_mfa.py','--speech-archive',speech_archive,'--mfa-output',pure,'--output',reconciled]
+  if qwen_predictions: rec_cmd.extend(['--qwen-output',qwen_predictions])
+  commands.append([str(x) for x in rec_cmd]); code,sec=logged(rec_cmd,output/'mfa_reconcile.log',env); timings['mfa_reconcile_seconds']=sec
+@@ -76,6 +71,6 @@ def main():
+  for key in ('qwen_fa_zero_duration_word_rate','qwen_fa_zero_duration_words','qwen_fa_total_words','zero_duration_words','total_words','zero_duration_chunk_rate','zero_duration_speech_rate','background_audio_chunks','failure_speeches'):
+   if key in reconciled_summary: speech[key]=reconciled_summary[key]
+  dump(speech_output/'summary.json',speech)
+- qwen_summary=json.loads((qwen/'error_stats.json').read_text()) if qwen and (qwen/'error_stats.json').exists() else None
+- report={'status':'complete','method':'speech_routed_fa','dataset':a.dataset,'source_root':str(PARENT),'output_root':str(output),'gpu_count':len([x for x in a.gpus.split(',') if x.strip()]),'gpus':a.gpus,'mfa_jobs':a.mfa_jobs,'timings_seconds':timings,'total_seconds':time.perf_counter()-started,'upstream':upstream_state,'upstream_stage_reports':reports(output/'upstream_output',a.dataset),'speech_fa':speech,'pure_mfa':mfa,'mfa_reconciliation':reconciled_summary,'qwen_fa':qwen_summary,'anomalies':anomalies,'clean_data_dir':str(clean_dir),'anomaly_data_dir':str(anomaly_dir),'commands':commands,'code_sha256':hashlib.sha256((ROOT/'src/process_speeches.py').read_bytes()).hexdigest()}; dump(output/'fa_report.json',report); dump(output/'call_stack.json',{'commands':commands,'stages':['run_fa_pipeline.py','parent/run.py -> upstream nine stages','ROVER recordings -> src/process_speeches.py -> one speech JSON with two speaker chunk lists','route_inputs/mfa_recordings -> src/run_recordings_mfa.py -> src/mfa/process.py','route_inputs/qwen_fa_input.jsonl -> src/qwen3-fa/process.py (optional)','reconcile_mfa.py -> background_audio.json + filtered speech_archive.json','anomaly_filter.py -> fa_data or fa_anomalies (whole speech JSON)','fa_report.json'],'python':{'pipeline':str(PIPELINE_PYTHON),'mfa':str(MFA_PYTHON),'qwen':str(a.qwen_python),'version':sys.version}}); print(json.dumps(report,ensure_ascii=False,indent=2))
++ qwen_summary=json.loads((qwen/'error_stats.json').read_text()) if qwen and (qwen/'error_stats.json').exists() else {key:mfa.get(key) for key in ('multilingual_chunks','fallback_chunks','fallback_subchunks','raw_qwen_zero_duration_words')}
++ report={'status':'complete','method':'mfa_first_chunk_qwen','dataset':a.dataset,'source_root':str(PARENT),'output_root':str(output),'gpu_count':len([x for x in a.gpus.split(',') if x.strip()]),'gpus':a.gpus,'mfa_jobs':a.mfa_jobs,'timings_seconds':timings,'total_seconds':time.perf_counter()-started,'upstream':upstream_state,'upstream_stage_reports':reports(output/'upstream_output',a.dataset),'speech_fa':speech,'pure_mfa':mfa,'mfa_reconciliation':reconciled_summary,'qwen_fa':qwen_summary,'anomalies':anomalies,'clean_data_dir':str(clean_dir),'anomaly_data_dir':str(anomaly_dir),'commands':commands,'code_sha256':hashlib.sha256((ROOT/'src/process_speeches.py').read_bytes()).hexdigest()}; dump(output/'fa_report.json',report); dump(output/'call_stack.json',{'commands':commands,'stages':['run_fa_pipeline.py','parent/run.py -> upstream nine stages','ROVER recordings -> src/process_speeches.py -> one speech JSON with two speaker chunk lists','route_inputs/mfa_recordings -> src/run_hybrid_fa.py -> language-specific MFA baseline -> multilingual Qwen replacement -> zero-duration language-subchunk MFA','reconcile_mfa.py -> background_audio.json + filtered speech_archive.json','anomaly_filter.py -> fa_data or fa_anomalies (whole speech JSON)','fa_report.json'],'python':{'pipeline':str(PIPELINE_PYTHON),'mfa':str(MFA_PYTHON),'qwen':str(a.qwen_python),'version':sys.version}}); print(json.dumps(report,ensure_ascii=False,indent=2))
+ if __name__=='__main__': main()
+diff --git a/sz-fa/src/anomaly_filter.py b/sz-fa/src/anomaly_filter.py
+index e88a88c..735da92 100644
+--- a/sz-fa/src/anomaly_filter.py
++++ b/sz-fa/src/anomaly_filter.py
+@@ -59,9 +59,13 @@ def main():
+         for chunk in chunks:
+             flags = []
+             langs = set(chunk.get('languages') or []) - {'unknown'}
+-            if len(langs) > 1: flags.append('multi_language')
++            # Multilingual chunks are handled by the hybrid aligner.
+             if chunk.get('id') in background_by_id:
+                 flags.append('missing_fa_alignment')
++            if chunk.get('alignment_issues'):
++                flags.append('alignment_error')
++            if any(abs(float(w.get('end', 0)) - float(w.get('start', 0))) <= 1e-7 for w in chunk.get('words', [])):
++                flags.append('zero_duration_word')
+             if chunk.get('messy_code') or chunk.get('alignment_status') == 'failed':
+                 flags.append('asr_messy_code' if chunk.get('messy_code') else 'alignment_error')
+             q = qwen.get(chunk.get('id'))
+diff --git a/sz-fa/src/process_speeches.py b/sz-fa/src/process_speeches.py
+index 6a20647..19c2eaf 100644
+--- a/sz-fa/src/process_speeches.py
++++ b/sz-fa/src/process_speeches.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Build speech archives and speech-level MFA/Qwen-FA route inputs."""
++"""Build speech archives and MFA-first chunk route inputs."""
+ import argparse
+ import collections
+ import hashlib
+@@ -16,7 +16,7 @@ LANG_RANGES = {
+     'ja': re.compile(r'[\u3040-\u30ff\u31f0-\u31ff]'),
+     'ko': re.compile(r'[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]'),
+     'th': re.compile(r'[\u0e00-\u0e7f]'),
+-    'vi': re.compile(r'[ăâđêôơưĂÂĐÊÔƠƯ]'),
++    'vi': re.compile(r'[ăâđêôơưĂÂĐÊÔƠƯ\u1ea0-\u1ef9]'),
+     'ar': re.compile(r'[\u0600-\u06ff]'),
+     'ru': re.compile(r'[\u0400-\u04ff]'),
+     'hi': re.compile(r'[\u0900-\u097f]'),
+@@ -58,10 +58,10 @@ def languages(text, evidence=()):
+     text = text or ''
+     evidence_codes = {code for value in evidence if (code := normalize_language(value))}
+     found = {key for key, pattern in LANG_RANGES.items() if pattern.search(text)}
+-    if 'ja' in found and 'zh' not in evidence_codes:
++    if ('ja' in found or 'ja' in evidence_codes) and 'zh' not in evidence_codes:
+         found.discard('zh')
+     found.update(evidence_codes)
+-    if re.search(r'[A-Za-z]', text) and not evidence_codes.intersection({'vi'}):
++    if re.search(r'[A-Za-z]', text) and 'vi' not in (evidence_codes | found):
+         found.add('en')
+     return sorted(found) or ['unknown']
+ 
+@@ -240,9 +240,10 @@ def main():
+         if has_messy and args.rerun_results:
+             route, status = 'failed by asr messy code', 'failed by asr messy code'
+         else:
+-            route, status = ('qwen-fa' if len(speech_languages) > 1 else 'mfa'), ('pending_asr_messy_review' if has_messy else 'complete')
++            route, status = 'mfa', ('pending_asr_messy_review' if has_messy else 'complete')
+         for row in all_chunks:
+-            row['speech_language_set'] = speech_languages; row['speech_route'] = route; row['route'] = route
++            row['speech_language_set'] = speech_languages; row['speech_route'] = route
++            row['route'] = ('qwen-fa' if len(row['languages']) > 1 else 'mfa') if route == 'mfa' else route
+         speech = dict(speech_id=speech_id, route=route, languages=speech_languages,
+                       speakers={sp: [r['id'] for r in all_chunks if r['speaker'] == sp] for sp in ('speaker_1', 'speaker_2')},
+                       chunks=all_chunks, speaker_count=len({r['speaker'] for r in all_chunks}), status=status)
+@@ -264,16 +265,9 @@ def main():
+                                            text=row.get('text', ''), language='auto'))
+         if route == 'mfa':
+             payload = dict(speech_id=speech_id, chunks=[dict(id=row['id'], text=row.get('text', ''),
+-                              chunk=row['_chunk'], speaker=row['speaker'], language=row['languages'][0] if row['languages'] else 'unknown') for row in all_chunks])
++                              chunk=row['_chunk'], speaker=row['speaker'], language=row['languages'][0] if row['languages'] else 'unknown',
++                              language_evidence=row.get('language_evidence', [])) for row in all_chunks])
+             (mfa_recordings / f'{len(speeches):08d}.json').write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+-        elif route == 'qwen-fa':
+-            for row in all_chunks:
+-                qwen_path = qwen_audio / (safe_filename(row['id']) + '.wav'); materialize_chunk(row, qwen_path)
+-                qwen_input.append(dict(id=row['id'], speech_id=speech_id, speaker=row['speaker'], audio=str(qwen_path),
+-                                       text=row.get('text', ''), duration=row['duration'], chunk_start=0., chunk_end=row['duration'],
+-                                       channel=row.get('channel'), language=row['languages'][0] if len(row['languages']) == 1 else 'auto',
+-                                       source_chunk_start=row['start'], source_chunk_end=row['end'],
+-                                       source_audio_path=row.get('audio_path') or row.get('path')))
+ 
+     total_words = qwen_words = qwen_zero_words = zero_words = zero_chunks = zero_speeches = 0
+     for speech in speeches:
+@@ -288,6 +282,8 @@ def main():
+     summary = dict(status='complete', speeches=len(speeches), chunks=sum(len(s['chunks']) for s in speeches),
+                    routes={'mfa': sum(s['route'] == 'mfa' for s in speeches), 'qwen_fa': sum(s['route'] == 'qwen-fa' for s in speeches),
+                            'failed_by_asr_messy_code': sum(s['route'] == 'failed by asr messy code' for s in speeches)},
++                   routing_policy='MFA baseline for all chunks; multilingual chunks replaced by Qwen; zero-duration Qwen -> language-subchunk MFA',
++                   chunk_routes=dict(collections.Counter(row['route'] for speech in speeches for row in speech['chunks'])),
+                    language_counts=dict(counts), qwen_fa_zero_duration_word_rate=qwen_zero_words / qwen_words if qwen_words else 0.,
+                    qwen_fa_zero_duration_words=qwen_zero_words, qwen_fa_total_words=qwen_words, zero_duration_words=zero_words,
+                    total_words=total_words, zero_duration_chunk_rate=zero_chunks / max(1, sum(len(s['chunks']) for s in speeches)),
+diff --git a/sz-fa/src/qwen3-fa+mfa/process.py b/sz-fa/src/qwen3-fa+mfa/process.py
+index 06c0246..4fb5f37 100644
+--- a/sz-fa/src/qwen3-fa+mfa/process.py
++++ b/sz-fa/src/qwen3-fa+mfa/process.py
+@@ -1,18 +1,19 @@
+-"""Run Qwen, then CPU MFA chunk repair with midpoint sentence fallback."""
++"""Default to MFA-first chunk replacement; legacy repair requires opt-in."""
+ from pathlib import Path
+ import sys
+ 
+ ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT/'src'))
+ sys.path.insert(0, str(ROOT/'src/qwen3-fa'))
+ from process import parser, run
+-from repair import SentenceRepair
+ 
+ 
+ def main():
+     p = parser()
++    p.add_argument('--fa-policy', choices=['hybrid', 'legacy'], default='hybrid')
+     p.add_argument('--mfa-python', type=Path, default=ROOT/'models/mfa/bin/python')
+-    p.add_argument('--dictionary', type=Path, default=ROOT/'models/mfa-english/dictionary/english_us_arpa.dict')
+-    p.add_argument('--acoustic-model', type=Path, default=ROOT/'models/mfa-english/english_us_arpa.zip')
++    p.add_argument('--dictionary', type=Path, default=ROOT.parent/'models/mfa-english/dictionary/english_us_arpa.dict')
++    p.add_argument('--acoustic-model', type=Path, default=ROOT.parent/'models/mfa-english/english_us_arpa.zip')
+     p.add_argument('--mfa-jobs', type=int, default=8)
+     p.add_argument('--mfa-timeout', type=int, default=1800)
+     p.add_argument('--padding', type=float, default=0.35)
+@@ -20,6 +21,11 @@ def main():
+     p.add_argument('--mfa-repair-scope', choices=['sentence', 'chunk'], default='chunk')
+     p.add_argument('--no-mfa-sentence-fallback', action='store_false', dest='mfa_sentence_fallback', default=True)
+     args = p.parse_args()
++    if args.fa_policy == 'hybrid':
++        from hybrid_bridge import cli_run
++        cli_run(args)
++        return
++    from repair import SentenceRepair
+     for path in [args.mfa_python, args.dictionary, args.acoustic_model]:
+         if not path.exists() and args.complex_handling == 'off':
+             p.error('Missing MFA dependency: '+str(path))
+diff --git a/sz-fa/src/qwen3-fa/core.py b/sz-fa/src/qwen3-fa/core.py
+index 6abf8e1..172c7fb 100644
+--- a/sz-fa/src/qwen3-fa/core.py
++++ b/sz-fa/src/qwen3-fa/core.py
+@@ -84,10 +84,13 @@ class QwenAligner:
+ 
+     def language(self, row):
+         language = row.get('language') or self.language_name
++        # The public aligner requires a tokenizer selector. Its generic
++        # tokenizer handles mixed Latin/CJK text without a language prompt.
++        # Do not reject mixed-language input before it reaches the model.
++        if language is None or str(language).strip().casefold() in ('', 'auto'):
++            return 'auto'
+         aliases = {'en': 'English', 'zh': 'Chinese', 'ja': 'Japanese', 'ko': 'Korean'}
+         language = aliases.get(language, language)
+-        if language in (None, 'auto'):
+-            raise ValueError('Alignment requires an explicit language')
+         supported = self.model.get_supported_languages()
+         if supported and language.casefold() not in {x.casefold() for x in supported}:
+             raise ValueError('Unsupported alignment language: ' + language)
+diff --git a/sz-fa/src/reconcile_mfa.py b/sz-fa/src/reconcile_mfa.py
+index b302b32..06fe321 100644
+--- a/sz-fa/src/reconcile_mfa.py
++++ b/sz-fa/src/reconcile_mfa.py
+@@ -37,9 +37,10 @@ def main():
+         speech_failure_reasons = []
+         failed_chunks = []
+         for chunk in speech.get('chunks', []):
+-            is_mfa = speech.get('route') == 'mfa'
++            is_mfa = chunk['id'] in result or speech.get('route') == 'mfa'
+             aligned = result.get(chunk['id'], {}) if is_mfa else qwen.get(chunk['id'], {})
+-            backend = 'MFA' if is_mfa else 'Qwen FA'
++            backend = aligned.get('backend', 'MFA' if is_mfa else 'Qwen FA')
++            chunk['fa_backend'] = backend
+             reason = aligned.get('error') or (f'Missing {backend} alignment'
+                      if chunk.get('text', '').strip() and not aligned.get('words') else None)
+             fa_failed = bool(aligned.get('error') or (not aligned.get('words') and not chunk.get('text', '').strip()))
+@@ -69,8 +70,9 @@ def main():
+                     chunk['alignment_status'] = 'failed' if aligned.get('error') else 'aligned'
+                     if aligned.get('error'):
+                         chunk['alignment_error'] = aligned['error']
+-                    if aligned.get('issues'):
+-                        chunk['alignment_issues'] = aligned['issues']
++                    for key in ('issues', 'boundary_repair', 'mfa_boundary_repair', 'language_subchunks', 'fallback_reason'):
++                        if aligned.get(key):
++                            chunk['alignment_' + key if key == 'issues' else key] = aligned[key]
+                 kept.append(chunk)
+         speech['chunks'] = kept
+         speech['background_audio_chunks'] = sum(x['conversation_id'] == speech['speech_id'] for x in background)
+@@ -102,11 +104,15 @@ def main():
+             zeros = sum(abs(float(w.get('end', 0)) - float(w.get('start', 0))) <= 1e-7 for w in words)
+             zero_words += zeros; zero_chunks += bool(zeros); speech_zero |= bool(zeros)
+         zero_speeches += speech_zero
+-    for row in qwen.values():
++    hybrid_qwen = {key: value for key, value in result.items() if value.get('backend') in {'qwen-fa', 'mfa-subchunks'}}
++    for row in {**qwen, **hybrid_qwen}.values():
+         words = row.get('words', [])
+         qwen_words += len(words); qwen_zero_words += sum(abs(float(w.get('end', 0)) - float(w.get('start', 0))) <= 1e-7 for w in words)
+         qwen_chunks += 1; qwen_failed += bool(row.get('error') or (row.get('text', '').strip() and not words))
+-    summary = dict(speeches=len(kept_speeches), input_speeches=len(speeches), chunks=kept_total,
++    hybrid_summary_path = a.mfa_output / 'summary.json'
++    hybrid_summary = json.loads(hybrid_summary_path.read_text()) if hybrid_summary_path.exists() else {}
++    summary = dict(fallback_chunks=hybrid_summary.get('fallback_chunks', 0),
++                   raw_qwen_zero_duration_words=hybrid_summary.get('raw_qwen_zero_duration_words', 0), speeches=len(kept_speeches), input_speeches=len(speeches), chunks=kept_total,
+                    background_audio_chunks=len(background), failure_speeches=len(failures),
+                    qwen_fa_chunks=qwen_chunks, qwen_fa_words=qwen_words,
+                    qwen_fa_zero_duration_words=qwen_zero_words,
+diff --git a/sz-fa/src/run_recordings_mfa.py b/sz-fa/src/run_recordings_mfa.py
+index bf8c6e9..ca6b0df 100644
+--- a/sz-fa/src/run_recordings_mfa.py
++++ b/sz-fa/src/run_recordings_mfa.py
+@@ -52,6 +52,7 @@ def load_rows(recordings):
+                 text=item.get('text', '').strip(), audio=str(audio),
+                 original_text=item.get('original_text', item.get('text', '').strip()),
+                 language=item.get('language'),
++                language_evidence=item.get('language_evidence') or [],
+                 recording_id=chunk.get('recording_id'),
+                 chunk_start=start, chunk_end=end, duration=end - start,
+                 channel=int(chunk.get('channel', 0)),
+@@ -94,7 +95,11 @@ def _word_entries(aligned, work, task_id):
+ 
+ 
+ def run_batch(rows, start, output, jobs, mfa_python, dictionary, acoustic, epsilon,
+-              mfa_language=None, no_tokenization=False, no_threading=False, timeout=14400):
++              mfa_language=None, no_tokenization=False, no_threading=False, timeout=14400,
++              normalizer=normalize_mfa_words, start_method=None):
++    # MFA creates symlinks to intermediate archives; relative work paths
++    # produce broken link targets and silently empty alignment extraction.
++    output = Path(output).resolve()
+     batch = rows[start:start + 5000]
+     work_root = output / 'batches'
+     batch_dir = work_root / f'b{start:07d}'
+@@ -111,13 +116,15 @@ def run_batch(rows, start, output, jobs, mfa_python, dictionary, acoustic, epsil
+             handle = handles[source]
+             a, b = row['audio_start_sample'], row['audio_end_sample']
+             if a is None or b is None:
+-                a = round(row['chunk_start'] * handle.samplerate)
+-                b = round(row['chunk_end'] * handle.samplerate)
++                origin = row.get('audio_time_origin', 0.)
++                a = round((row['chunk_start']-origin) * handle.samplerate)
++                b = round((row['chunk_end']-origin) * handle.samplerate)
+             handle.seek(int(a))
+             samples = handle.read(int(b) - int(a), dtype='float32', always_2d=True)
+             if len(samples) == 0:
+                 raise ValueError(f'Empty audio for {row["id"]}')
+-            channel = row['channel'] if row['channel'] < samples.shape[1] else 0
++            requested_channel = row.get('audio_channel', row['channel'])
++            channel = requested_channel if requested_channel < samples.shape[1] else 0
+             audio = samples[:, channel]
+             if handle.samplerate != 16000:
+                 audio = soxr.resample(audio, handle.samplerate, 16000)
+@@ -133,8 +140,12 @@ def run_batch(rows, start, output, jobs, mfa_python, dictionary, acoustic, epsil
+                LD_LIBRARY_PATH=str(prefix / 'lib') + os.pathsep + env.get('LD_LIBRARY_PATH', ''),
+                MFA_ROOT_DIR=str(batch_dir / 'cache'), CUDA_VISIBLE_DEVICES='',
+                OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
+-    command = [str(mfa_python), '-c',
+-               'from montreal_forced_aligner.command_line.mfa import mfa_cli; mfa_cli()',
++    cli_code = 'from montreal_forced_aligner.command_line.mfa import mfa_cli; mfa_cli()'
++    if start_method is not None:
++        if start_method not in {'fork', 'spawn', 'forkserver'}:
++            raise ValueError('Invalid multiprocessing start method')
++        cli_code = f'import multiprocessing as mp; mp.set_start_method({start_method!r}, force=True); ' + cli_code
++    command = [str(mfa_python), '-c', cli_code,
+                'align', str(corpus), str(dictionary), str(acoustic), str(aligned),
+                '--output_format', 'json', '--num_jobs', str(jobs),
+                '--temporary_directory', str(temporary), '--single_speaker',
+@@ -173,9 +184,10 @@ def run_batch(rows, start, output, jobs, mfa_python, dictionary, acoustic, epsil
+                 words.append(dict(text=label, start=a, end=b, source='mfa'))
+             if row['text'] and not words:
+                 raise ValueError('MFA produced no words')
+-            words, repair = normalize_mfa_words(words, row['chunk_start'], row['chunk_end'], epsilon)
++            original_words = [dict(w) for w in words]
++            words, repair = normalizer(words, row['chunk_start'], row['chunk_end'], epsilon)
+             modes[repair['mode']] += 1
+-            result = dict(row, words=words, mfa_boundary_repair=repair)
++            result = dict(row, words=words, original_words=original_words, mfa_boundary_repair=repair)
+             result['text'] = row.get('original_text', row['text'])
+             predictions.append(result)
+         except Exception as exc:
+diff --git a/models/qwen3-fa-mfa/final_script/legacy_adapter.py b/models/qwen3-fa-mfa/final_script/legacy_adapter.py
+new file mode 100644
+index 0000000..cf6465a
+--- /dev/null
++++ b/models/qwen3-fa-mfa/final_script/legacy_adapter.py
+@@ -0,0 +1,226 @@
++"""Explicit legacy V3 adapter for Qwen-first sentence repair.
++
++The upstream implementation stays under ``models/qwen3-fa-mfa/source``.  This
++adapter only translates V3 Rover tasks to its row format and translates the
++repaired rows back to the result shape consumed by V3 finalization.
++"""
++from pathlib import Path
++import sys
++import tempfile
++from types import SimpleNamespace
++
++import soundfile as sf
++
++from audio_pipeline.common import ROOT
++
++
++_SOURCE = ROOT / 'models' / 'qwen3-fa-mfa' / 'source'
++sys.path.insert(0, str(_SOURCE / 'qwen3-fa'))
++sys.path.insert(1, str(_SOURCE / 'qwen3-fa+mfa'))
++
++from core import QwenAligner  # noqa: E402
++from process import audit  # noqa: E402
++from repair import SentenceRepair  # noqa: E402
++from sentences import sentence_spans  # noqa: E402
++
++
++class Adapter:
++    """One long-lived Qwen aligner with the upstream MFA sentence repair."""
++
++    def __init__(self, job):
++        self.job = job
++        self.cfg = dict(job.get('settings', {}))
++        self.root = ROOT
++        self.backend = job.get('backend', 'public')
++        self.device = 'cuda:0' if job.get('device') is not None else 'cpu'
++        self.aligner = QwenAligner(job['checkpoint'], device=self.device,
++                                   backend=self.backend,
++                                   language=self.cfg.get('language', 'English'),
++                                   tolerance=self.cfg.get('timestamp_tolerance', .08))
++        self.mfa_python = self._configured_path('mfa_python', 'models/mfa/bin/python')
++        self.dictionary = self._configured_path(
++            'dictionary', 'models/mfa-english/dictionary/english_us_arpa.dict')
++        self.acoustic_model = self._configured_path(
++            'acoustic_model', 'models/mfa-english/english_us_arpa.zip')
++        self.mfa_jobs = int(job.get('mfa_jobs', 8))
++        self.mfa_timeout = int(job.get('mfa_timeout', 1800))
++        self.padding = float(job.get('padding', .35))
++        for path in (self.mfa_python, self.dictionary, self.acoustic_model):
++            if not path.exists():
++                raise FileNotFoundError('Missing MFA dependency: ' + str(path))
++
++    def _configured_path(self, name, default):
++        value = self.job.get(name, default)
++        path = Path(value)
++        return (path if path.is_absolute() else self.root / path).resolve()
++
++    @staticmethod
++    def _row(item):
++        chunk = item['chunk']
++        audio = chunk.get('audio_path') or chunk.get('path')
++        if not audio:
++            raise ValueError('Alignment chunk has no audio path')
++        start = float(chunk.get('start', 0.0))
++        end = float(chunk.get('end', start + chunk.get('duration', 0.0)))
++        return dict(id=item['id'], audio=str(Path(audio).resolve()), text=item['text'],
++                    duration=float(chunk.get('duration', end - start)),
++                    chunk_start=start, chunk_end=end,
++                    audio_start_sample=chunk.get('audio_start_sample'),
++                    audio_end_sample=chunk.get('audio_end_sample'),
++                    recording_id=chunk.get('recording_id'), channel=chunk.get('channel'),
++                    language=item.get('language'))
++
++    @staticmethod
++    def _chunk_audio(row, directory):
++        """Return an audio path whose duration matches the alignment chunk.
++
++        V3 manifests may point at a full enhanced recording while carrying the
++        chunk's sample bounds separately. Qwen alignment operates on the audio
++        path it receives, so pass it an actual chunk-sized file.
++        """
++        source = Path(row['audio'])
++        info = sf.info(source)
++        expected = float(row['duration'])
++        if abs(float(info.duration) - expected) <= 0.08:
++            return row
++
++        start = row.get('audio_start_sample')
++        end = row.get('audio_end_sample')
++        if start is None:
++            start = round(float(row['chunk_start']) * info.samplerate)
++        if end is None:
++            end = round(float(row['chunk_end']) * info.samplerate)
++        start, end = int(start), int(end)
++        if not (0 <= start < end <= info.frames):
++            raise ValueError(
++                f"Invalid audio bounds for {row['id']}: {start}:{end} "
++                f"of {info.frames} frames")
++
++        audio, rate = sf.read(source, start=start, stop=end,
++                              dtype='float32', always_2d=True)
++        actual = len(audio) / rate
++        if abs(actual - expected) > 0.08:
++            raise ValueError(
++                f"Audio duration mismatch for {row['id']}: "
++                f"slice={actual:.3f}s metadata={expected:.3f}s")
++        target = Path(directory) / f"{row['id']}.wav"
++        sf.write(target, audio, rate, subtype='PCM_16')
++        prepared = dict(row, audio=str(target), duration=actual)
++        return prepared
++
++    def _prediction(self, item, row, words, language):
++        # Qwen3-ASR releases have returned both structured mapping objects and
++        # tuple-like ``(text, start, end)`` items from the public align call.
++        # Normalize both forms at the adapter boundary so the V3 worker always
++        # receives the documented word dictionaries.
++        normalized = []
++        for word in words:
++            if isinstance(word, dict):
++                normalized.append(self._word_mapping(word))
++            elif hasattr(word, 'text') and hasattr(word, 'start_time'):
++                normalized.append(dict(text=word.text,
++                                       start=float(word.start_time),
++                                       end=float(getattr(word, 'end_time'))))
++            elif isinstance(word, (tuple, list)):
++                # Some qwen-asr builds expose a one-element list or a list of
++                # small mapping fragments instead of one mapping object.
++                if len(word) == 1:
++                    normalized.append(self._word_mapping(word[0]))
++                elif all(isinstance(part, dict) for part in word):
++                    merged = {}
++                    for part in word:
++                        merged.update(part)
++                    normalized.append(self._word_mapping(merged))
++                elif len(word) >= 3:
++                    text = next((part for part in word if isinstance(part, str)), '')
++                    numbers = [part for part in word if isinstance(part, (int, float))]
++                    mappings = [part for part in word if isinstance(part, dict)]
++                    merged = {}
++                    for part in mappings:
++                        merged.update(part)
++                    if text and 'text' not in merged:
++                        merged['text'] = text
++                    if len(numbers) >= 2:
++                        merged.setdefault('start', numbers[-2]); merged.setdefault('end', numbers[-1])
++                    normalized.append(self._word_mapping(merged))
++                else:
++                    raise TypeError(f'Unsupported Qwen alignment word type: {type(word).__name__}')
++            else:
++                raise TypeError(f'Unsupported Qwen alignment word type: {type(word).__name__}')
++        value = dict(row, words=normalized, language=language,
++                     sentences=sentence_spans(row['text'], language,
++                                              self.aligner.model.aligner_processor))
++        value['audio'] = row['audio']
++        value['source_audio'] = row['audio']
++        return value
++
++    @staticmethod
++    def _word_mapping(word):
++        if not isinstance(word, dict):
++            raise TypeError(f'Unsupported Qwen alignment word value: {type(word).__name__}')
++        text = word.get('text', word.get('word', ''))
++        start = word.get('start', word.get('start_time'))
++        end = word.get('end', word.get('end_time'))
++        if start is None or end is None:
++            raise TypeError('Qwen alignment word has no start/end timestamps')
++        return dict(text=str(text), start=float(start), end=float(end))
++
++    def _repair(self, predictions):
++        audit(predictions)
++        if not any(row.get('issues') or row.get('error') for row in predictions):
++            return
++        with tempfile.TemporaryDirectory(prefix='qwen3-fa-mfa-',
++                                          dir=tempfile.gettempdir()) as directory:
++            args = SimpleNamespace(output=Path(directory), padding=self.padding,
++                                   mfa_python=self.mfa_python,
++                                   dictionary=self.dictionary,
++                                   acoustic_model=self.acoustic_model,
++                                   mfa_jobs=self.mfa_jobs,
++                                   mfa_timeout=self.mfa_timeout,
++                                   mfa_language=getattr(self, 'mfa_language', None),
++                                   mfa_no_tokenization=getattr(self, 'mfa_no_tokenization', False),
++                                   text_normalizer=getattr(self, 'mfa_text_normalizer', None))
++            SentenceRepair(args, self.aligner).repair(predictions)
++
++    @staticmethod
++    def _v3_result(item, prediction):
++        words = []
++        for word in prediction.get('words', []):
++            words.append({key: word[key] for key in ('text', 'start', 'end')})
++        value = dict(text=item['text'], chunk=item['chunk'], words=words)
++        if prediction.get('language'):
++            value['language'] = prediction['language']
++        if not item['text'].strip():
++            value['empty_transcript'] = True
++        return value
++
++    def process(self, item):
++        return self.process_batch([item])[0]
++
++    def process_batch(self, items):
++        rows = [self._row(item) for item in items]
++        # Keep chunk files alive through MFA repair, which re-reads row['audio'].
++        with tempfile.TemporaryDirectory(prefix='qwen3-fa-chunks-') as directory:
++            rows = [self._chunk_audio(row, directory) for row in rows]
++            predictions = [None] * len(items)
++            active = [(index, item, row) for index, (item, row) in enumerate(zip(items, rows))
++                      if item['text'].strip()]
++            if active:
++                values = self.aligner.batch([row for _, _, row in active], strict=False)
++                for ((words, language), _aligned_row), (index, item, row) in zip(values, active):
++                    predictions[index] = self._prediction(item, row, words, language)
++            for index, (item, row) in enumerate(zip(items, rows)):
++                if predictions[index] is None:
++                    predictions[index] = dict(row, words=[], language=item.get('language'),
++                                              sentences=[])
++            self._repair(predictions)
++            return [self._v3_result(item, prediction)
++                    for item, prediction in zip(items, predictions)]
++
++    def close(self):
++        """Release references before the worker exits."""
++        self.aligner = None
++
++    def close_job(self):
++        """Keep the aligner resident between persistent-worker bundles."""
++        return None
+diff --git a/pipeline/audio_pipeline/hybrid_finalization.py b/pipeline/audio_pipeline/hybrid_finalization.py
+new file mode 100644
+index 0000000..105f153
+--- /dev/null
++++ b/pipeline/audio_pipeline/hybrid_finalization.py
+@@ -0,0 +1,32 @@
++"""Apply the shared boundary constraints after all V3 recording batches arrive."""
++import copy
++from pathlib import Path
++import sys
++
++METHOD = 'mfa_first_chunk_qwen'
++
++
++def reconcile(values):
++    if not any(v.get('fa_method') == METHOD for v in values):
++        return values, None
++    sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'sz-fa/src'))
++    from hybrid_policy import stitch_chunks
++    output = copy.deepcopy(values)
++    rows = []
++    for value in output:
++        chunk = value['chunk']
++        rows.append(dict(id=chunk['id'], audio=chunk.get('audio_path') or chunk.get('path'),
++            recording_id=chunk['recording_id'], channel=chunk['channel'],
++            chunk_start=chunk['start'], chunk_end=chunk['end'], words=value.get('words', []),
++            original_words=value.get('fa_original_words', value.get('words', [])),
++            backend=value.get('fa_backend', 'mfa'),
++            **({'error':value['fa_error']} if value.get('fa_error') else {})))
++    repairs = stitch_chunks(rows)
++    for value, row in zip(output, rows):
++        value['words'] = row['words']
++        value['fa_recording_reconciled'] = True
++        if row.get('error'):
++            value['fa_error'] = row['error']
++            value['alignment_status'] = 'failed'
++    return output, dict(method=METHOD, repairs=repairs,
++        failed_chunks=sum(bool(r.get('error')) for r in rows))
+diff --git a/sz-fa/src/hybrid_policy.py b/sz-fa/src/hybrid_policy.py
+new file mode 100644
+index 0000000..3861be7
+--- /dev/null
++++ b/sz-fa/src/hybrid_policy.py
+@@ -0,0 +1,185 @@
++"""Pure timestamp/language policy for MFA-first chunk replacement.
++
++All endpoint budgets refer to the original words, including when both sides
++need repair. A failed repair leaves its caller's words untouched.
++"""
++import math
++from process_speeches import languages, normalize_language, LANG_RANGES
++
++EPS = 1e-8
++
++
++def fit_words(words, lower, upper, bounds=None, budget=.020, retention=.9):
++    """Propagate inward from either edge, consuming gaps before moving words.
++
++    ``bounds`` optionally gives each word its own audio chunk limits. No fixed
++    neighbour count is used. Output is committed only if every constraint holds.
++    """
++    original = [dict(w) for w in words]
++    out = [dict(w) for w in words]
++    limits = bounds or [(lower, upper)] * len(out)
++    if len(limits) != len(out) or not math.isfinite(lower) or not math.isfinite(upper) or lower >= upper:
++        raise ValueError('invalid compression bounds')
++    durations = []
++    for w, (lo, hi) in zip(original, limits):
++        if not all(math.isfinite(float(w[k])) for k in ('start', 'end')) or not lo < hi:
++            raise ValueError('invalid compression input')
++        d = w['end'] - w['start']
++        if d <= EPS:
++            raise ValueError('zero/negative duration word cannot be compressed')
++        durations.append(d)
++    # Left-side contact: shorten the end first, then shift the start only as
++    # much as necessary to retain 90%. Continue backwards only across contact.
++    edge = upper
++    for i in range(len(out) - 1, -1, -1):
++        w = out[i]
++        w['end'] = min(w['end'], edge, limits[i][1])
++        w['start'] = min(w['start'], w['end'] - retention * durations[i])
++        edge = w['start']
++    # Symmetric right-side contact. Final validation detects incompatible
++    # contacts and enforces the cumulative budget against ORIGINAL endpoints.
++    edge = lower
++    for i, w in enumerate(out):
++        w['start'] = max(w['start'], edge, limits[i][0])
++        w['end'] = max(w['end'], w['start'] + retention * durations[i])
++        edge = w['end']
++    for i, (w, old, (lo, hi), d) in enumerate(zip(out, original, limits, durations)):
++        if (abs(w['start'] - old['start']) > budget + EPS or
++                abs(w['end'] - old['end']) > budget + EPS or
++                w['end'] - w['start'] < retention * d - EPS or
++                w['start'] < max(lower, lo) - EPS or w['end'] > min(upper, hi) + EPS or
++                (i and w['start'] < out[i-1]['end'] - EPS)):
++            raise ValueError(f'compression infeasible at word {i}: endpoint budget/chunk bounds/90% duration')
++    return out, dict(mode='bounded_compression' if out != original else 'unchanged',
++                     endpoint_budget_seconds=budget, minimum_duration_ratio=retention,
++                     words_adjusted=sum(a != b for a, b in zip(out, original)))
++
++
++def chunk_languages(row):
++    evidence = row.get('language_evidence') or [row.get('language')]
++    return languages(row.get('text', ''), evidence)
++
++
++def primary_language(row):
++    detected = chunk_languages(row)
++    declared = normalize_language(row.get('language'))
++    if declared in detected:
++        return declared
++    # A baseline still runs on mixed chunks, using the dominant script. Its
++    # result is replaced atomically; it never substitutes for a failed Qwen run.
++    scores = {code: len(LANG_RANGES[code].findall(row['text'])) if code in LANG_RANGES
++              else sum(c.isascii() and c.isalpha() for c in row['text']) for code in detected}
++    return max(scores, key=scores.get)
++
++
++def language_subchunks(row, words):
++    """Use Qwen word timing anchors to crop contiguous language runs.
++
++    Zero-duration words remain in their run's transcript. Run boundaries use
++    adjacent Qwen anchors when usable. Collapsed, reversed or nonfinite anchors
++    fall back to text-weighted AUDIO crops over the parent chunk. These estimated
++    crop boundaries are explicitly tagged; all final word times come from MFA.
++    """
++    if not words:
++        raise ValueError('no Qwen words for language subdivision')
++    context = chunk_languages(row)
++    groups = []
++    for word in words:
++        text = word['text']
++        hint = 'ja' if 'ja' in context and 'zh' not in context else 'vi' if 'vi' in context else None
++        codes = languages(text, [hint] if hint and ((hint == 'ja' and LANG_RANGES['zh'].search(text)) or (hint == 'vi' and any(c.isalpha() and c.isascii() for c in text))) else [])
++        # Punctuation follows its preceding run, or the first known language.
++        codes = [c for c in codes if c != 'unknown']
++        if len(codes) > 1:
++            raise ValueError('Qwen word spans multiple languages: ' + text)
++        code = codes[0] if codes else (groups[-1]['language'] if groups else primary_language(row))
++        if not groups or groups[-1]['language'] != code:
++            groups.append(dict(language=code, words=[]))
++        groups[-1]['words'].append(word)
++    lower, upper = row['chunk_start'], row['chunk_end']
++    if not all(math.isfinite(v) for v in (lower, upper)) or upper <= lower:
++        raise ValueError('invalid parent chunk for language subdivision')
++    boundaries = [lower]
++    for left, right in zip(groups, groups[1:]):
++        boundary = (left['words'][-1]['end'] + right['words'][0]['start']) / 2
++        boundaries.append(min(upper, max(lower, boundary)) if math.isfinite(boundary) else float('nan'))
++    boundaries.append(upper)
++    method = 'qwen_anchors'
++    if any(not math.isfinite(a) or not math.isfinite(b) or b-a <= EPS
++           for a, b in zip(boundaries, boundaries[1:])):
++        # Do not feed an empty crop into MFA or invent corrected Qwen word
++        # times. Repartition the whole AUDIO chunk into positive language runs.
++        weights = [max(1, sum(c.isalnum() for w in g['words'] for c in w['text'])) for g in groups]
++        total = sum(weights)
++        boundaries = [lower]
++        cumulative = 0
++        for weight in weights[:-1]:
++            cumulative += weight
++            boundaries.append(lower + (upper-lower)*cumulative/total)
++        boundaries.append(upper)
++        method = 'text_weighted_after_invalid_qwen_anchors'
++    out = []
++    for index, group in enumerate(groups):
++        lo, hi = boundaries[index:index+2]
++        if hi - lo <= EPS:
++            raise ValueError('parent audio too short for positive language subchunks')
++        out.append(dict(row, id=f"{row['id']}::lang{index}", language=group['language'],
++                        text=' '.join(w['text'] for w in group['words']),
++                        original_text=' '.join(w['text'] for w in group['words']),
++                        chunk_start=lo, chunk_end=hi, duration=hi-lo,
++                        audio_start_sample=None, audio_end_sample=None,
++                        parent_id=row['id'], language_partition_method=method,
++                        estimated_audio_partition=method != 'qwen_anchors'))
++    return out
++
++
++def stitch_chunks(rows):
++    """Keep replacement chunks fixed; compress surrounding baseline runs.
++
++    Work only within a recording/channel. Failure is explicit on every chunk
++    in the affected run; original timestamps are kept for audit.
++    """
++    from collections import defaultdict
++    tracks = defaultdict(list)
++    for row in rows:
++        tracks[(row.get('dataset'), row.get('recording_id') or row['audio'], row.get('channel', 0))].append(row)
++    repairs = []
++    for track in tracks.values():
++        track.sort(key=lambda r: (r['chunk_start'], r['chunk_end']))
++        index = 0
++        while index < len(track):
++            if track[index].get('backend') != 'mfa' or track[index].get('error'):
++                index += 1
++                continue
++            stop = index
++            while stop < len(track) and track[stop].get('backend') == 'mfa' and not track[stop].get('error'):
++                stop += 1
++            run = track[index:stop]
++            words = [w for r in run for w in r.get('original_words', r['words'])]
++            limits = [(r['chunk_start'], r['chunk_end']) for r in run for w in r['words']]
++            left = track[index-1] if index else None
++            right = track[stop] if stop < len(track) else None
++            lo, hi = run[0]['chunk_start'], run[-1]['chunk_end']
++            if left and not left.get('error') and left.get('words'):
++                lo = max(lo, left['words'][-1]['end'])
++            if right and not right.get('error') and right.get('words'):
++                hi = min(hi, right['words'][0]['start'])
++            try:
++                fitted, repair = fit_words(words, lo, hi, limits)
++                pos = 0
++                for r in run:
++                    n = len(r['words']); r['words'] = fitted[pos:pos+n]; pos += n
++                if repair['words_adjusted']:
++                    repairs.append(dict(chunk_ids=[r['id'] for r in run], **repair))
++            except ValueError as exc:
++                for r in run:
++                    r['error'] = 'chunk boundary: ' + str(exc)
++                repairs.append(dict(chunk_ids=[r['id'] for r in run], error=str(exc)))
++            index = stop
++        # Replacement-to-replacement contacts have no adjustable baseline.
++        for left, right in zip(track, track[1:]):
++            if (left.get('words') and right.get('words') and
++                    left['words'][-1]['end'] > right['words'][0]['start'] + EPS):
++                for r in (left, right):
++                    r.setdefault('error', 'unresolved chunk overlap')
++    return repairs
+diff --git a/sz-fa/src/run_hybrid_fa.py b/sz-fa/src/run_hybrid_fa.py
+new file mode 100644
+index 0000000..af2817b
+--- /dev/null
++++ b/sz-fa/src/run_hybrid_fa.py
+@@ -0,0 +1,391 @@
++#!/usr/bin/env python3
++"""MFA baseline on all chunks; replace multilingual chunks with Qwen FA.
++
++Runs in the Qwen Python environment; MFA is isolated in its own CPU subprocess.
++Results retain recording timestamps. Input failures remain auditable records.
++"""
++import argparse
++import collections
++from concurrent.futures import ThreadPoolExecutor
++import gzip
++import hashlib
++import json
++import os
++from pathlib import Path
++import re
++import sys
++import time
++
++from hybrid_policy import chunk_languages, primary_language, fit_words, language_subchunks, stitch_chunks
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT / 'sz-fa/src/qwen3-fa'))
++from core import QwenAligner
++from process import word_issues
++from run_recordings_mfa import load_rows, run_batch
++
++RESOURCE_NAMES = {
++    'en': ('english', 'english_us_arpa', 'english_us_arpa', None),
++    'zh': ('mandarin', 'mandarin_china_mfa', 'mandarin_mfa', 'mandarin'),
++    'ja': ('japanese', 'japanese_mfa', 'japanese_mfa', 'japanese'),
++    'ko': ('korean', 'korean_mfa', 'korean_mfa', 'korean'),
++    'th': ('thai', 'thai_mfa', 'thai_mfa', 'thai'),
++    'vi': ('vietnamese', 'vietnamese_mfa', 'vietnamese_mfa', 'vietnamese'),
++}
++
++
++def dump(path, value):
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n')
++
++
++def write_rows(path, rows):
++    path.parent.mkdir(parents=True, exist_ok=True)
++    opener = gzip.open if path.suffix == '.gz' else open
++    with opener(path, 'wt', encoding='utf-8') as handle:
++        for row in rows:
++            handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
++
++
++def read_rows(path):
++    opener = gzip.open if path.suffix == '.gz' else open
++    with opener(path, 'rt', encoding='utf-8') as handle:
++        return [json.loads(line) for line in handle if line.strip()]
++
++
++def modified_rows(root, limit=None):
++    """Sample offsets in the source manifest refer to its native sample rate."""
++    import soundfile as sf
++    rows = []
++    infos = {}
++    for path in sorted((root / 'per_dataset').glob('*.jsonl')):
++        for item in read_rows(path):
++            audio = item['source_path']
++            row = dict(item, id=item['chunk_id'], audio=audio, text=item['modified_text'],
++                       channel=int(re.search(r'_c(\d+)_', item['chunk_id']).group(1)),
++                       audio_start_sample=item['start_sample'], audio_end_sample=item['end_sample'])
++            try:
++                if audio not in infos:
++                    infos[audio] = sf.info(audio)
++                info = infos[audio]
++                lo, hi = item['start_sample'], item['end_sample']
++                if lo is None or hi is None or not 0 <= lo < hi <= info.frames:
++                    raise ValueError('invalid source sample bounds')
++                if row['channel'] >= info.channels:
++                    raise ValueError('source channel out of range')
++                row.update(chunk_start=lo/info.samplerate, chunk_end=hi/info.samplerate,
++                           duration=(hi-lo)/info.samplerate, source_sample_rate=info.samplerate)
++            except Exception as exc:
++                row.update(error='input audio: ' + str(exc), chunk_start=0.,
++                           chunk_end=float(item.get('duration') or 0.), duration=float(item.get('duration') or 0.))
++            rows.append(row)
++            if limit and len(rows) >= limit:
++                return rows
++        print(json.dumps(dict(stage='scan', dataset=path.stem, chunks=len(rows), audio_files=len(infos))), flush=True)
++    return rows
++
++
++def resources(code, model_root, overrides=None):
++    if overrides and code in overrides:
++        entry = overrides[code]
++        paths = Path(entry['dictionary']), Path(entry['acoustic_model'])
++        tokenizer = None
++    else:
++        if code not in RESOURCE_NAMES:
++            raise ValueError('unsupported MFA language: ' + code)
++        folder, dictionary, acoustic, tokenizer = RESOURCE_NAMES[code]
++        base = model_root / ('mfa-' + folder)
++        paths = base / 'dictionary' / (dictionary + '.dict'), base / (acoustic + '.zip')
++    for path in paths:
++        if not path.exists():
++            raise ValueError('missing MFA resource: ' + str(path))
++    return *paths, tokenizer
++
++
++def bounded_normalizer(words, lo, hi, epsilon):
++    return fit_words(words, lo, hi)
++
++
++def mfa_text(text, code):
++    """Pre-tokenize outside MFA's Python 3.14 environment.
++
++    Chinese uses Han character units (the model's dictionary includes them),
++    Japanese uses nagisa as in the Qwen frontend; whitespace languages retain
++    their existing units. MFA still uses the language-specific phone lexicon.
++    """
++    if code == 'zh':
++        return re.sub(r'([\u3400-\u4dbf\u4e00-\u9fff])', r' \1 ', text)
++    if code == 'ja':
++        import nagisa
++        return ' '.join(nagisa.tagging(text).words)
++    if code == 'th':
++        from pythainlp.tokenize import word_tokenize
++        return ' '.join(word_tokenize(text, keep_whitespace=False))
++    return text
++
++
++def align_mfa(rows, output, args):
++    """Group by actual language; cache raw batches against exact input/config."""
++    groups = collections.defaultdict(list)
++    result = {}
++    for row in rows:
++        code = row.get('mfa_language') or primary_language(row)
++        try:
++            prepared = dict(row, original_text=row.get('original_text', row['text']),
++                            text=mfa_text(row['text'], code))
++            groups[code].append(prepared)
++        except Exception as exc:
++            result[row['id']] = dict(row, words=[], error='MFA tokenizer: ' + str(exc))
++    for code, group in sorted(groups.items()):
++        try:
++            dictionary, acoustic, tokenizer = resources(code, args.model_root, getattr(args, 'mfa_resource_overrides', None))
++        except ValueError as exc:
++            result.update((r['id'], dict(r, words=[], error=str(exc))) for r in group)
++            continue
++        work = output / code
++        (work / 'logs').mkdir(parents=True, exist_ok=True)
++        (work / 'batch_results').mkdir(exist_ok=True)
++        # Modifying input or resources cannot accidentally reuse old batches.
++        signature = hashlib.sha256(json.dumps(dict(rows=group, jobs=args.mfa_jobs,
++            mfa_python=str(Path(args.mfa_python).resolve()), mfa_batch_size=args.mfa_batch_size,
++            dictionary=str(dictionary.resolve()), acoustic=str(acoustic.resolve()),
++            mfa_runner_sha256=hashlib.sha256(Path(__file__).with_name('run_recordings_mfa.py').read_bytes()).hexdigest(),
++            multiprocessing_start='fork', no_tokenization=True, dictionary_mtime=dictionary.stat().st_mtime_ns, acoustic_mtime=acoustic.stat().st_mtime_ns),
++            sort_keys=True).encode()).hexdigest()
++        state_path = work / 'input_sha256.txt'
++        if state_path.exists() and state_path.read_text() != signature:
++            raise ValueError('MFA resume input/config changed: ' + str(work))
++        state_path.write_text(signature)
++        def process_batch(start):
++            batch = group[start:start+args.mfa_batch_size]
++            batch_root = work / f'part{start:07d}'
++            (batch_root / 'logs').mkdir(parents=True, exist_ok=True)
++            (batch_root / 'batch_results').mkdir(exist_ok=True)
++            cache = batch_root / 'batch_results/b0000000.jsonl.gz'
++            cached = cache.exists()
++            if cached:
++                try:
++                    values = read_rows(cache)
++                    if [r['id'] for r in values] != [r['id'] for r in batch]:
++                        raise ValueError('cached batch IDs disagree with input')
++                    return start, values, True
++                except (OSError, EOFError, ValueError):
++                    # An interrupted gzip write is not a completed batch.
++                    cache.rename(cache.with_name(cache.name + f'.invalid.{time.time_ns()}'))
++            try:
++                run_batch(batch, 0, batch_root, args.mfa_jobs, args.mfa_python,
++                          dictionary, acoustic, 1e-5, None,
++                          no_tokenization=True, no_threading=True, timeout=args.mfa_timeout,
++                          normalizer=bounded_normalizer, start_method='fork')
++                return start, read_rows(cache), False
++            except Exception as exc:
++                write_rows(batch_root / 'batch_failure.jsonl', [dict(id=r['id'], error=str(exc)) for r in batch])
++                return start, [dict(r, words=[], error=str(exc)) for r in batch], False
++
++        completed = 0
++        # Only CPU MFA batches overlap. Qwen remains a single small GPU batch.
++        # map yields in input order, keeping exports and counts deterministic.
++        with ThreadPoolExecutor(max_workers=getattr(args, 'mfa_batch_workers', 1)) as pool:
++            for start, values, cached in pool.map(process_batch, range(0, len(group), args.mfa_batch_size)):
++                result.update((r['id'], r) for r in values)
++                completed += len(values)
++                print(json.dumps(dict(stage='mfa', language=code, start=start, done=completed,
++                                      total=len(group), cached=cached,
++                                      failed=sum(bool(r.get('error')) for r in values))), flush=True)
++    return result
++
++
++def crop(row, path):
++    import soundfile as sf
++    import soxr
++    with sf.SoundFile(row['audio']) as handle:
++        lo, hi = row.get('audio_start_sample'), row.get('audio_end_sample')
++        if lo is None or hi is None:
++            origin = row.get('audio_time_origin', 0.)
++            lo, hi = round((row['chunk_start']-origin)*handle.samplerate), round((row['chunk_end']-origin)*handle.samplerate)
++        handle.seek(lo)
++        audio = handle.read(hi-lo, dtype='float32', always_2d=True)
++        if len(audio) != hi-lo or not len(audio):
++            raise ValueError('short/empty audio crop')
++        audio = audio[:, row.get('audio_channel', row['channel'])]
++        if handle.samplerate != 16000:
++            audio = soxr.resample(audio, handle.samplerate, 16000)
++        path.parent.mkdir(parents=True, exist_ok=True)
++        sf.write(path, audio, 16000)
++    return dict(row, audio=str(path), chunk_start=0., chunk_end=row['duration'], language='auto')
++
++
++def run(rows, output, args):
++    started = time.perf_counter()
++    for row in rows:
++        row['languages'] = chunk_languages(row)
++    baseline = align_mfa([r for r in rows if not r.get('error') and r['text'].strip()], output/'baseline_mfa', args)
++    previous_baseline_seconds = getattr(args, 'previous_baseline_seconds', 0.)
++    timings = dict(baseline_mfa_seconds=time.perf_counter()-started+previous_baseline_seconds)
++    # modified_chunks.original_text is provenance from before text repair,
++    # whereas the supplied text is the authoritative FA transcript.
++    final = {r['id']: dict(baseline.get(r['id'], r), backend='mfa', text=r['text']) for r in rows}
++    for r in final.values():
++        r.setdefault('words', [])
++    multi = [r for r in rows if len(r['languages']) > 1 and not r.get('error')]
++    raw_qwen, pending = [], []
++    aligner = None
++    qstarted = time.perf_counter()
++    if multi:
++        aligner = QwenAligner(args.checkpoint, device=args.device, language='auto',
++                              backend=getattr(args, 'backend', 'public'))
++    for start in range(0, len(multi), args.batch_size):
++        active = multi[start:start+args.batch_size]
++        crops = []
++        for row in active:
++            try:
++                crops.append((row, crop(row, output/'qwen_audio'/f'{hashlib.sha256(row["id"].encode()).hexdigest()}.wav')))
++            except Exception as exc:
++                final[row['id']] = dict(row, backend='qwen-fa', words=[], error=str(exc))
++        # Isolate failures so one bad example cannot discard its batch peers.
++        try:
++            values = aligner.batch([local for _, local in crops], strict=False) if crops else []
++        except Exception:
++            values = []
++            for row, local in crops:
++                try:
++                    values.extend(aligner.batch([local], strict=False))
++                except Exception as exc:
++                    values.append(((None, str(exc)), local))
++        for ((words, lang), local), (row, _) in zip(values, crops):
++            value = dict(row, backend='qwen-fa', words=[], qwen_language=lang)
++            try:
++                if words is None:
++                    raise ValueError(lang)
++                offset = row['chunk_start']
++                value['words'] = [dict(w, start=w['start']+offset, end=w['end']+offset, source='qwen-fa') for w in words]
++                raw_qwen.append(dict(value))
++                if row['text'].strip() and not words:
++                    raise ValueError('Qwen produced no words')
++                if any(abs(w['end']-w['start']) <= 1e-7 for w in value['words']):
++                    parts = language_subchunks(row, value['words'])
++                    for part in parts:
++                        part['mfa_language'] = part['language']
++                    pending.append((row, parts))
++                    value['backend'] = 'mfa-subchunks'
++                    value['fallback_reason'] = 'qwen_zero_duration'
++                    value['language_partition_method'] = parts[0]['language_partition_method']
++                    value['estimated_audio_partition'] = parts[0]['estimated_audio_partition']
++                else:
++                    value['words'], value['boundary_repair'] = fit_words(value['words'], row['chunk_start'], row['chunk_end'])
++            except Exception as exc:
++                value['error'] = str(exc)
++            final[row['id']] = value
++        for _, local in crops:
++            Path(local['audio']).unlink(missing_ok=True)
++        print(json.dumps(dict(stage='qwen', done=min(start+len(active),len(multi)), total=len(multi))), flush=True)
++    # Release only this process's GPU model before CPU fallback work.
++    if aligner is not None:
++        del aligner
++        import torch
++        torch.cuda.empty_cache()
++    timings['qwen_seconds'] = time.perf_counter()-qstarted
++    fstarted = time.perf_counter()
++    fallback = align_mfa([part for _, parts in pending for part in parts], output/'fallback_mfa', args)
++    for row, parts in pending:
++        value = final[row['id']]
++        values = [fallback[p['id']] for p in parts]
++        value['language_subchunks'] = [dict(id=p['id'], language=p['language'], start=p['chunk_start'], end=p['chunk_end'],
++                                           language_partition_method=p['language_partition_method'],
++                                           estimated_audio_partition=p['estimated_audio_partition'],
++                                           error=v.get('error')) for p, v in zip(parts, values)]
++        if any(v.get('error') for v in values):
++            value['error'] = 'MFA language subchunk failed: ' + '; '.join(v['error'] for v in values if v.get('error'))
++        else:
++            value['words'] = [dict(w, language=p['language']) for p, v in zip(parts, values) for w in v['words']]
++    timings['fallback_mfa_seconds'] = time.perf_counter()-fstarted
++    results = [final[r['id']] for r in rows]
++    repairs = stitch_chunks(results)
++    write_rows(output/'raw_qwen_predictions.jsonl', raw_qwen)
++    write_rows(output/'alignment_predictions.jsonl', results)
++    write_rows(output/'batch_results/b0000000.jsonl.gz', results)
++    dump(output/'boundary_repairs.json', repairs)
++    for r in results:
++        r['issues'] = word_issues(r['words'], r['chunk_start'], r['chunk_end'])
++    # Write after audit, so all export formats contain the same issues.
++    write_rows(output/'alignment_predictions.jsonl', results)
++    write_rows(output/'batch_results/b0000000.jsonl.gz', results)
++    write_rows(output/'failures.jsonl', [dict(id=r['id'], error=r.get('error'), issues=r['issues']) for r in results if r.get('error') or r['issues']])
++    audio = sum(r['duration'] for r in rows)
++    attempt_elapsed = time.perf_counter()-started
++    elapsed = attempt_elapsed+previous_baseline_seconds
++    def stats(values):
++        words = [w for r in values for w in r['words']]
++        return dict(chunks=len(values), words=len(words),
++                    failed_chunks=sum(bool(r.get('error')) for r in values),
++                    review_chunks=sum(bool(r.get('error') or r.get('issues')) for r in values),
++                    zero_duration_words=sum(abs(w['end']-w['start'])<=1e-7 for w in words),
++                    oov_words=sum(w['text'] in {'<unk>', 'spn'} for w in words),
++                    audio_seconds=sum(r['duration'] for r in values))
++    summary = dict(method='mfa_first_chunk_qwen', complete=True, status='complete', device=args.device,
++                   totals=stats(results), backend_chunks=dict(collections.Counter(r['backend'] for r in results)),
++                   multilingual_chunks=len(multi), fallback_chunks=len(pending),
++                   fallback_subchunks=sum(len(parts) for _,parts in pending),
++                   baseline_failed_chunks=sum(bool(r.get('error')) for r in baseline.values()),
++                   raw_qwen_zero_duration_words=sum(abs(w['end']-w['start'])<=1e-7 for r in raw_qwen for w in r['words']),
++                   timings_seconds=timings, elapsed_seconds=elapsed,
++                   attempt_elapsed_seconds=attempt_elapsed, previous_baseline_seconds=previous_baseline_seconds,
++                   mfa_batch_workers=getattr(args, 'mfa_batch_workers', 1), mfa_jobs_per_batch=args.mfa_jobs if hasattr(args, 'mfa_jobs') else None,
++                   rtf_wall=elapsed/audio if audio else None,
++                   datasets={dataset: stats([r for r in results if r.get('dataset', 'recordings') == dataset]) for dataset in sorted({r.get('dataset','recordings') for r in results})})
++    summary['totals']['rtf_wall'] = summary['rtf_wall']
++    dump(output/'summary.json', summary)
++    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
++    return summary
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    inputs = parser.add_mutually_exclusive_group(required=True)
++    inputs.add_argument('--recordings', type=Path)
++    inputs.add_argument('--modified-chunks', type=Path)
++    inputs.add_argument('--input-manifest', type=Path, help='Resume from a previously validated input_manifest.jsonl')
++    parser.add_argument('--output', type=Path, required=True)
++    parser.add_argument('--model-root', type=Path, default=ROOT/'models')
++    parser.add_argument('--mfa-resource-config', type=Path, help='JSON language -> dictionary/acoustic_model path overrides')
++    parser.add_argument('--mfa-python', type=Path, default=ROOT/'sz-fa/models/mfa/bin/python')
++    parser.add_argument('--mfa-jobs', type=int, default=8)
++    parser.add_argument('--mfa-batch-size', type=int, default=2000)
++    parser.add_argument('--mfa-batch-workers', type=int, default=1, help='Concurrent CPU MFA batches; total jobs = workers * mfa-jobs')
++    parser.add_argument('--previous-baseline-seconds', type=float, default=0., help='Elapsed seconds from interrupted baseline attempts, included in cumulative RTF')
++    parser.add_argument('--mfa-timeout', type=int, default=14400)
++    parser.add_argument('--checkpoint', type=Path, default=ROOT/'sz-fa/models/qwen3-forced-aligner/checkpoints')
++    parser.add_argument('--device', default='cuda:0')
++    parser.add_argument('--backend', choices=['public', 'native'], default='public')
++    parser.add_argument('--batch-size', type=int, default=2)
++    parser.add_argument('--limit', type=int)
++    args = parser.parse_args()
++    if args.previous_baseline_seconds < 0 or min(args.mfa_batch_workers, args.mfa_jobs, args.mfa_batch_size, args.batch_size) < 1 or args.mfa_batch_size > 5000:
++        parser.error('batch/job sizes must be positive and MFA batch size <= 5000')
++    args.mfa_resource_overrides = {}
++    if args.mfa_resource_config:
++        config_path = args.mfa_resource_config.resolve()
++        args.mfa_resource_overrides = json.loads(config_path.read_text())
++        for entry in args.mfa_resource_overrides.values():
++            for key in ('dictionary', 'acoustic_model'):
++                path = Path(entry[key])
++                entry[key] = str(path if path.is_absolute() else (config_path.parent/path).resolve())
++    args.output = args.output.resolve()
++    args.output.mkdir(parents=True, exist_ok=True)
++    started = time.perf_counter()
++    rows = (read_rows(args.input_manifest) if args.input_manifest else
++            modified_rows(args.modified_chunks, args.limit) if args.modified_chunks else
++            load_rows(args.recordings) if any(args.recordings.glob('*.json')) else [])
++    if args.limit:
++        rows = rows[:args.limit]
++    if len({r['id'] for r in rows}) != len(rows):
++        raise ValueError('duplicate chunk IDs')
++    dump(args.output/'input_inventory.json', dict(chunks=len(rows), audio_seconds=sum(r['duration'] for r in rows),
++        input_errors=sum(bool(r.get('error')) for r in rows), input_scan_seconds=time.perf_counter()-started,
++        languages=dict(collections.Counter('+'.join(chunk_languages(r)) for r in rows))))
++    write_rows(args.output/'input_manifest.jsonl', rows)
++    run(rows, args.output, args)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/sz-fa/src/hybrid_bridge.py b/sz-fa/src/hybrid_bridge.py
+new file mode 100644
+index 0000000..6cf867a
+--- /dev/null
++++ b/sz-fa/src/hybrid_bridge.py
+@@ -0,0 +1,88 @@
++"""Compatibility bridge for original CLI and V3 adapters to the shared FA policy.
++
++Run the engine in its own interpreter to avoid collisions with the original
++adapters' generic ``core``/``process`` modules. MFA remains a CPU subprocess.
++"""
++import json
++import math
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++ROOT = Path(__file__).resolve().parents[2]
++METHOD = 'mfa_first_chunk_qwen'
++
++
++def audio_row(row):
++    """Support both whole recordings and physical crops with recording offsets."""
++    import soundfile as sf
++    value = dict(row)
++    value['channel'] = int(value.get('channel') or 0)
++    info = sf.info(value['audio'])
++    value.setdefault('audio_time_origin', 0.)
++    value.setdefault('audio_channel', 0 if info.channels == 1 else value['channel'])
++    value.setdefault('audio_start_sample', None)
++    value.setdefault('audio_end_sample', None)
++    physical = (value['audio_start_sample'] in (None, 0) and
++                value['audio_end_sample'] in (None, info.frames) and
++                math.isclose(info.duration, value['duration'], abs_tol=.08))
++    if physical:
++        value['audio_time_origin'] = value['chunk_start']
++        value['audio_start_sample'], value['audio_end_sample'] = 0, info.frames
++    return value
++
++
++def run_rows(rows, output, *, checkpoint, mfa_python, model_root=ROOT/'models',
++             device='cuda:0', backend='public', batch_size=4, mfa_jobs=8, mfa_timeout=1800,
++             resource_overrides=None, python=None):
++    output = Path(output).resolve()
++    output.mkdir(parents=True, exist_ok=True)
++    manifest = output/'bridge_input.jsonl'
++    prepared = [audio_row(r) for r in rows]
++    manifest.write_text(''.join(json.dumps(r, ensure_ascii=False, allow_nan=False)+'\n' for r in prepared))
++    command = [str(python or sys.executable), str(ROOT/'sz-fa/src/run_hybrid_fa.py'),
++               '--input-manifest', str(manifest), '--output', str(output),
++               '--checkpoint', str(checkpoint), '--device', str(device), '--backend', backend,
++               '--batch-size', str(batch_size), '--model-root', str(model_root),
++               '--mfa-python', str(mfa_python), '--mfa-jobs', str(mfa_jobs),
++               '--mfa-timeout', str(mfa_timeout)]
++    if resource_overrides:
++        config = output/'mfa_resource_overrides.json'
++        config.write_text(json.dumps(resource_overrides))
++        command += ['--mfa-resource-config', str(config)]
++    env = dict(os.environ)
++    env['PYTHONPATH'] = str(ROOT/'vendor')+os.pathsep+env.get('PYTHONPATH', '')
++    log = output/'hybrid.log'
++    with log.open('w') as handle:
++        result = subprocess.run(command, env=env, stdout=handle, stderr=subprocess.STDOUT)
++    if result.returncode:
++        raise RuntimeError('Hybrid FA failed: '+log.read_text()[-6000:])
++    predictions = [json.loads(l) for l in (output/'alignment_predictions.jsonl').open() if l.strip()]
++    if [r['id'] for r in predictions] != [r['id'] for r in rows]:
++        raise ValueError('Hybrid FA returned incomplete or reordered results')
++    return predictions
++
++
++def cli_run(args):
++    """Preserve --input and standard exports of the original FA+MFA CLI."""
++    # These imports belong to the original CLI's already selected source tree.
++    from process import load_rows
++    from prediction_format import write_predictions, export_json
++    from process_speeches import normalize_language
++    rows = load_rows(args.input)
++    overrides = {}
++    code = normalize_language(args.language)
++    if code in ('ja', 'vi'):
++        for row in rows:
++            if not row.get('language'):
++                row['language'] = code
++    if code and code != 'unknown':
++        overrides[code] = dict(dictionary=str(args.dictionary.resolve()), acoustic_model=str(args.acoustic_model.resolve()))
++    predictions = run_rows(rows, args.output, checkpoint=args.checkpoint,
++        mfa_python=args.mfa_python, device=args.device, backend=args.backend, batch_size=args.batch_size,
++        mfa_jobs=args.mfa_jobs, mfa_timeout=args.mfa_timeout, resource_overrides=overrides)
++    write_predictions(args.output, predictions)
++    if args.export_unit:
++        normalized = [json.loads(l) for l in (args.output/'predictions.jsonl').open() if l.strip()]
++        export_json(args.output, normalized, args.export_unit)
+diff --git a/sz-fa/src/benchmark_hybrid_fa.py b/sz-fa/src/benchmark_hybrid_fa.py
+new file mode 100644
+index 0000000..3de848e
+--- /dev/null
++++ b/sz-fa/src/benchmark_hybrid_fa.py
+@@ -0,0 +1,220 @@
++#!/usr/bin/env python3
++"""Audit final hybrid FA output and export result/RTF statistics.
++
++Model alignment failures are counted separately from policy/coverage violations.
++Only chunks present in the supplied input manifest are compared at boundaries.
++"""
++import argparse
++import collections
++import csv
++import hashlib
++import gzip
++import json
++import math
++from pathlib import Path
++
++
++def read_rows(path):
++    with Path(path).open(encoding='utf-8') as stream:
++        for line in stream:
++            if line.strip():
++                yield json.loads(line)
++
++
++def statistics(rows):
++    counts = collections.Counter()
++    audio = 0.
++    for row in rows:
++        audio += row['duration']
++        failed = bool(row.get('error'))
++        counts['chunks'] += 1
++        counts['failed_chunks'] += failed
++        counts['review_chunks'] += bool(failed or row.get('issues'))
++        counts['successful_chunks'] += not failed
++        counts['successful_issue_free_chunks'] += not failed and not row.get('issues')
++        counts['words'] += len(row['words'])
++        counts['oov_words'] += sum(w['text'] in {'<unk>', 'spn'} for w in row['words'])
++        zeros = sum(abs(w['end']-w['start']) <= 1e-7 for w in row['words'])
++        counts['zero_duration_chunks'] += bool(zeros)
++        counts['successful_zero_duration_chunks'] += bool(zeros) if not failed else 0
++        counts['zero_duration_words'] += zeros
++        counts['successful_zero_duration_words'] += zeros if not failed else 0
++    return dict(counts, audio_seconds=audio)
++
++
++def audit(root, source_inventory=None, physical_gpu='2'):
++    summary = json.loads((root/'summary.json').read_text())
++    inputs = list(read_rows(root/'input_manifest.jsonl'))
++    rows = list(read_rows(root/'alignment_predictions.jsonl'))
++    raw_qwen = list(read_rows(root/'raw_qwen_predictions.jsonl'))
++    problems = []
++    raw_by = {r['id']: r for r in raw_qwen}
++    fallback_by = {}
++    for path in (root/'fallback_mfa').glob('*/part*/batch_results/*.jsonl.gz'):
++        with gzip.open(path,'rt',encoding='utf-8') as stream:
++            for line in stream:
++                value=json.loads(line); fallback_by[value['id']]=value
++    input_by = {r['id']: r for r in inputs}
++    output_by = {r['id']: r for r in rows}
++    if len(input_by) != len(inputs) or len(output_by) != len(rows):
++        problems.append(dict(reason='duplicate_ids'))
++    if input_by.keys() != output_by.keys():
++        problems.append(dict(reason='coverage_mismatch', missing=sorted(input_by.keys()-output_by.keys()),
++                             extra=sorted(output_by.keys()-input_by.keys())))
++    tracks = collections.defaultdict(list)
++    errors = collections.Counter()
++    for row in rows:
++        expected = input_by.get(row['id'])
++        if expected is not None:
++            if row['text'] != expected['text']:
++                problems.append(dict(id=row['id'],reason='input_transcript_changed'))
++            multi = len(expected.get('languages') or []) > 1
++            # The input manifest is saved before language scanning; final rows
++            # retain the scanner's evidence when the input lacks this field.
++            if not expected.get('languages'):
++                multi = len(row.get('languages') or []) > 1
++            if multi == (row['backend'] == 'mfa') and not expected.get('error'):
++                problems.append(dict(id=row['id'],reason='incorrect_chunk_backend'))
++        tracks[(row.get('dataset'),row.get('recording_id') or row['audio'],row.get('channel',0))].append(row)
++        if row.get('error'):
++            errors[row['error']] += 1
++            continue
++        previous = row['chunk_start']
++        for index, w in enumerate(row['words']):
++            if (not all(math.isfinite(w[k]) for k in ('start','end')) or
++                    w['end']-w['start'] <= 1e-7 or w['start'] < previous-1e-7 or
++                    w['start'] < row['chunk_start']-1e-7 or w['end'] > row['chunk_end']+1e-7):
++                problems.append(dict(id=row['id'],word=index,reason='invalid_successful_timestamp'))
++            previous = w['end']
++        if row['backend'] == 'mfa' and row.get('original_words') is not None:
++            original = row['original_words']
++            if len(original) != len(row['words']):
++                problems.append(dict(id=row['id'],reason='compression_word_count_changed'))
++            for index, (old,new) in enumerate(zip(original,row['words'])):
++                if (old['text'] != new['text'] or
++                        abs(old['start']-new['start']) > .02000001 or
++                        abs(old['end']-new['end']) > .02000001 or
++                        new['end']-new['start'] < .9*(old['end']-old['start'])-1e-8):
++                    problems.append(dict(id=row['id'],word=index,reason='compression_constraint_violation'))
++        if row['backend'] == 'qwen-fa':
++            from hybrid_policy import fit_words
++            raw = raw_by.get(row['id'])
++            if raw is None:
++                problems.append(dict(id=row['id'],reason='missing_raw_qwen_audit'))
++            else:
++                try:
++                    expected_words,_=fit_words(raw['words'],row['chunk_start'],row['chunk_end'])
++                    if len(expected_words)!=len(row['words']) or any(
++                            a['text']!=b['text'] or abs(a['start']-b['start'])>1e-7 or abs(a['end']-b['end'])>1e-7
++                            for a,b in zip(expected_words,row['words'])):
++                        problems.append(dict(id=row['id'],reason='replacement_timestamps_modified_during_stitch'))
++                except ValueError as exc:
++                    problems.append(dict(id=row['id'],reason='successful_qwen_outside_compression_constraints',error=str(exc)))
++        if row['backend'] == 'mfa-subchunks':
++            if any(w.get('source') != 'mfa' for w in row['words']):
++                problems.append(dict(id=row['id'],reason='fallback_did_not_replace_qwen_words'))
++            parts = row.get('language_subchunks',[])
++            if (not parts or abs(parts[0]['start']-row['chunk_start'])>1e-7 or
++                    abs(parts[-1]['end']-row['chunk_end'])>1e-7 or
++                    any(p['end'] <= p['start'] for p in parts) or
++                    any(abs(a['end']-b['start'])>1e-7 for a,b in zip(parts,parts[1:]))):
++                problems.append(dict(id=row['id'],reason='invalid_language_partition'))
++            expected_words=[]
++            for part in parts:
++                child=fallback_by.get(part['id'])
++                if child is None or child.get('error') or child.get('mfa_language')!=part['language']:
++                    problems.append(dict(id=row['id'],part_id=part['id'],reason='incorrect_or_missing_language_backend'))
++                    continue
++                for old,new in zip(child.get('original_words',[]),child['words']):
++                    if (abs(old['start']-new['start'])>.02000001 or abs(old['end']-new['end'])>.02000001 or
++                            new['end']-new['start']<.9*(old['end']-old['start'])-1e-8):
++                        problems.append(dict(id=row['id'],part_id=part['id'],reason='subchunk_compression_constraint_violation'))
++                expected_words.extend(child['words'])
++            if len(expected_words)!=len(row['words']) or any(
++                    a['text']!=b['text'] or abs(a['start']-b['start'])>1e-7 or abs(a['end']-b['end'])>1e-7
++                    for a,b in zip(expected_words,row['words'])):
++                problems.append(dict(id=row['id'],reason='fallback_timestamps_modified_during_stitch'))
++    for track in tracks.values():
++        track.sort(key=lambda r:(r['chunk_start'],r['chunk_end']))
++        for left,right in zip(track,track[1:]):
++            if (not left.get('error') and not right.get('error') and left['words'] and right['words'] and
++                    left['words'][-1]['end'] > right['words'][0]['start']+1e-7):
++                problems.append(dict(left=left['id'],right=right['id'],reason='successful_chunk_overlap'))
++    failure_categories=collections.Counter()
++    failed_rows=[r for r in rows if r.get('error')]
++    for row in failed_rows:
++        error=row['error']
++        category=('missing_language_resources' if 'unsupported MFA language' in error or 'missing MFA resource' in error else
++                  'unusable_qwen_time_anchors' if 'anchors do not define positive' in error else
++                  'no_mfa_word_intervals' if 'no word intervals' in error else 'other')
++        failure_categories[category]+=1
++    (root/'failed_chunks.jsonl').write_text(''.join(json.dumps(r,ensure_ascii=False,allow_nan=False)+'\n' for r in failed_rows))
++    stats = statistics(rows)
++    audio = stats['audio_seconds']
++    mixed_audio = sum(r['duration'] for r in rows if r['backend'] != 'mfa')
++    fallback_audio = sum(r['duration'] for r in rows if r.get('fallback_reason') == 'qwen_zero_duration')
++    timings = summary['timings_seconds']
++    raw_zero = sum(abs(w['end']-w['start'])<=1e-7 for r in raw_qwen for w in r['words'])
++    report = dict(status='passed' if not problems else 'validation_failed',
++        input_chunks=len(inputs), results=stats,
++        backend_chunks=dict(collections.Counter(r['backend'] for r in rows)),
++        raw_qwen_chunks=len(raw_qwen), raw_qwen_words=sum(len(r['words']) for r in raw_qwen),
++        raw_qwen_zero_duration_words=raw_zero,
++        raw_qwen_zero_duration_chunks=sum(any(abs(w['end']-w['start'])<=1e-7 for w in r['words']) for r in raw_qwen),
++        fallback_partition_failed_chunks=sum(r.get('backend')!='mfa-subchunks' and
++            any(abs(w['end']-w['start'])<=1e-7 for w in raw_by.get(r['id'],{}).get('words',[])) for r in rows),
++        fallback_successful_chunks=sum(r['backend']=='mfa-subchunks' and not r.get('error') and not r.get('issues') for r in rows),
++        fallback_failed_chunks=sum(r['backend']=='mfa-subchunks' and bool(r.get('error') or r.get('issues')) for r in rows),
++        fallback_chunks=summary['fallback_chunks'], fallback_subchunks=summary['fallback_subchunks'],
++        baseline_failed_chunks=summary['baseline_failed_chunks'],
++        failure_reasons=dict(errors), failure_categories=dict(failure_categories), validation_violations=len(problems),
++        timing=dict(fa_wall_seconds=summary['elapsed_seconds'],
++                    fa_rtf=summary['elapsed_seconds']/audio if audio else None,
++                    realtime_speedup=audio/summary['elapsed_seconds'] if summary['elapsed_seconds'] else None,
++                    baseline_mfa_seconds=timings['baseline_mfa_seconds'],
++                    baseline_mfa_rtf=timings['baseline_mfa_seconds']/audio if audio else None,
++                    qwen_seconds=timings['qwen_seconds'], qwen_audio_seconds=mixed_audio,
++                    qwen_rtf=timings['qwen_seconds']/mixed_audio if mixed_audio else None,
++                    fallback_mfa_seconds=timings['fallback_mfa_seconds'], fallback_audio_seconds=fallback_audio,
++                    fallback_mfa_rtf=timings['fallback_mfa_seconds']/fallback_audio if fallback_audio else None,
++                    definition='wall seconds / input audio seconds, including model loading and crops; directory preflight excluded'),
++        physical_gpu=physical_gpu,
++        mfa_batch_workers=summary.get('mfa_batch_workers',1),
++        mfa_jobs_per_batch=summary.get('mfa_jobs_per_batch'),
++        previous_baseline_seconds=summary.get('previous_baseline_seconds',0.),
++        attempt_elapsed_seconds=summary.get('attempt_elapsed_seconds',summary['elapsed_seconds']),
++        datasets={name:statistics([r for r in rows if r.get('dataset','recordings')==name])
++                  for name in sorted({r.get('dataset','recordings') for r in rows})},
++        input_manifest_sha256=hashlib.sha256((root/'input_manifest.jsonl').read_bytes()).hexdigest(),
++        boundary_scope='listed input chunks only, grouped by dataset/recording/channel')
++    resume_path=root/'resume_metadata.json'
++    if resume_path.exists():
++        report['resume_metadata']=json.loads(resume_path.read_text())
++    if source_inventory:
++        inventory=json.loads(source_inventory.read_text())
++        report['input_preflight']=inventory
++        report['timing']['fa_plus_preflight_seconds']=summary['elapsed_seconds']+inventory['input_scan_seconds']
++        report['timing']['fa_plus_preflight_rtf']=report['timing']['fa_plus_preflight_seconds']/audio if audio else None
++    (root/'benchmark_report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
++    (root/'validation_failures.jsonl').write_text(''.join(json.dumps(r,ensure_ascii=False)+'\n' for r in problems))
++    with (root/'dataset_results.csv').open('w',newline='') as stream:
++        # Counter fields appear only when records exist; use the union instead.
++        fields=['dataset',*dict.fromkeys(k for s in report['datasets'].values() for k in s)]
++        writer=csv.DictWriter(stream,fieldnames=fields);writer.writeheader()
++        for name,stats in report['datasets'].items():writer.writerow(dict(dataset=name,**stats))
++    return report
++
++
++def main():
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--output',type=Path,required=True)
++    parser.add_argument('--source-inventory',type=Path)
++    parser.add_argument('--physical-gpu',default='2')
++    args=parser.parse_args()
++    report=audit(args.output,args.source_inventory,args.physical_gpu)
++    print(json.dumps(report,ensure_ascii=False,indent=2))
++    if report['validation_violations']:
++        raise SystemExit(1)
++
++
++if __name__=='__main__':main()
+diff --git a/sz-fa/tests/test_hybrid_policy.py b/sz-fa/tests/test_hybrid_policy.py
+new file mode 100644
+index 0000000..ad05525
+--- /dev/null
++++ b/sz-fa/tests/test_hybrid_policy.py
+@@ -0,0 +1,205 @@
++import copy
++from pathlib import Path
++import sys
++import unittest
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
++from hybrid_policy import fit_words, language_subchunks, stitch_chunks, chunk_languages
++
++
++def word(a, b, text='x'):
++    return dict(text=text, start=a, end=b)
++
++
++class CompressionTests(unittest.TestCase):
++    def test_requested_two_word_propagation(self):
++        original = [word(0,.1), word(.1,.2)]
++        before = copy.deepcopy(original)
++        output, _ = fit_words(original, 0, .185)
++        self.assertEqual(original, before)
++        for w, expected in zip(output, [(0,.095),(.095,.185)]):
++            self.assertAlmostEqual(w['start'], expected[0]); self.assertAlmostEqual(w['end'], expected[1])
++
++    def test_cannot_distribute_contact_budget_across_many_words(self):
++        with self.assertRaises(ValueError):
++            fit_words([word(-i*.1,(-i+1)*.1) for i in range(20,0,-1)]+[word(0,.1),word(.1,.2)], -2,.15)
++
++    def test_right_symmetric(self):
++        output,_ = fit_words([word(0,.1),word(.1,.2)], .015, .2)
++        self.assertAlmostEqual(output[0]['end'], .105)
++        self.assertAlmostEqual(output[1]['start'], .105)
++
++    def test_gap_stops_propagation(self):
++        original = [word(0,.08),word(.1,.2)]
++        output,_ = fit_words(original, 0,.185)
++        self.assertEqual(output[0], original[0])
++
++    def test_chunk_bound_stricter_than_contact(self):
++        output,_=fit_words([word(.1,.202)],0,.205,[(0,.2)])
++        self.assertAlmostEqual(output[0]['end'],.2)
++
++    def test_atomic_failure(self):
++        original=[word(0,.1),word(.1,.2)]
++        before=copy.deepcopy(original)
++        with self.assertRaises(ValueError): fit_words(original,.02,.18)
++        self.assertEqual(original,before)
++
++    def test_zero_and_nonfinite_rejected(self):
++        for w in [word(.1,.1),word(float('nan'),.2),word(.2,.1)]:
++            with self.assertRaises(ValueError): fit_words([w],0,1)
++
++    def test_unbounded_number_of_neighbours(self):
++        original=[word(i*.001,(i+1)*.001) for i in range(100)]
++        output,_=fit_words(original,0,.095)
++        self.assertGreater(sum(a!=b for a,b in zip(original,output)),40)
++        for old,new in zip(original,output):
++            self.assertLessEqual(abs(old['start']-new['start']),.02000001)
++            self.assertGreaterEqual(new['end']-new['start'], .9*(old['end']-old['start'])-1e-8)
++
++    def test_inserted_qwen_fixed_and_track_isolation(self):
++        rows=[dict(id='a',audio='x',recording_id='r',channel=0,chunk_start=0.,chunk_end=.2,
++                   words=[word(0,.1),word(.1,.2)],backend='mfa'),
++              dict(id='b',audio='x',recording_id='r',channel=0,chunk_start=.185,chunk_end=.3,
++                   words=[word(.185,.3)],backend='qwen-fa'),
++              dict(id='c',audio='x',recording_id='r',channel=1,chunk_start=0.,chunk_end=.3,
++                   words=[word(0,.3)],backend='mfa')]
++        fixed=copy.deepcopy(rows[1]);other=copy.deepcopy(rows[2]);stitch_chunks(rows)
++        self.assertEqual(rows[1],fixed);self.assertEqual(rows[2],other)
++        self.assertAlmostEqual(rows[0]['words'][0]['end'],.095)
++
++    def test_cumulative_budget_uses_raw_original(self):
++        rows=[dict(id='a',audio='x',chunk_start=0.,chunk_end=.19,words=[word(.0,.19)],
++                   original_words=[word(0,.205)],backend='mfa'),
++              dict(id='b',audio='x',chunk_start=.18,chunk_end=.3,words=[word(.18,.3)],backend='qwen-fa')]
++        stitch_chunks(rows)
++        self.assertIn('error',rows[0])
++
++
++class LanguageTests(unittest.TestCase):
++    def test_all_29_recorded_anchor_failures_produce_positive_language_crops(self):
++        import json
++        cases=json.loads((Path(__file__).parent/'fixtures/collapsed_qwen_anchors.json').read_text())
++        self.assertEqual(len(cases),29)
++        for case in cases:
++            with self.subTest(chunk_id=case['row']['id']):
++                parts=language_subchunks(case['row'],case['words'])
++                self.assertTrue(all(p['estimated_audio_partition'] for p in parts))
++                self.assertTrue(all(p['chunk_start']<p['chunk_end'] for p in parts))
++                self.assertEqual(parts[0]['chunk_start'],case['row']['chunk_start'])
++                self.assertEqual(parts[-1]['chunk_end'],case['row']['chunk_end'])
++                self.assertEqual(' '.join(p['text'] for p in parts),' '.join(w['text'] for w in case['words']))
++
++    def test_chunk_language_separation(self):
++        self.assertEqual(chunk_languages(dict(text='hello')),['en'])
++        self.assertEqual(chunk_languages(dict(text='你好')),['zh'])
++        self.assertEqual(chunk_languages(dict(text='hello 你好')),['en','zh'])
++
++    def test_zero_word_preserved_in_language_subchunk(self):
++        row=dict(id='a',text='hello 你好 bye',chunk_start=1.,chunk_end=2.)
++        out=language_subchunks(row,[word(1.,1.2,'hello'),word(1.3,1.3,'你'),word(1.3,1.5,'好'),word(1.6,1.9,'bye')])
++        self.assertEqual([r['language'] for r in out],['en','zh','en'])
++        self.assertEqual(out[1]['text'],'你 好')
++        self.assertEqual(out[0]['chunk_start'],1.)
++        self.assertEqual(out[-1]['chunk_end'],2.)
++        self.assertTrue(all(a['chunk_end']==b['chunk_start'] for a,b in zip(out,out[1:])))
++
++    def test_japanese_kanji_and_latin_separation(self):
++        row=dict(id='a',text='こんにちは 世界 hello',chunk_start=0.,chunk_end=1.)
++        out=language_subchunks(row,[word(0,.3,'こんにちは'),word(.3,.6,'世界'),word(.7,1.,'hello')])
++        self.assertEqual([r['language'] for r in out],['ja','en'])
++
++    def test_collapsed_language_anchors_still_reach_mfa(self):
++        row=dict(id='a',text='kind 个 time',chunk_start=10.,chunk_end=11.)
++        words=[word(10.,10.8,'kind'),word(10.8,10.8,'个'),word(10.8,10.8,'time')]
++        before=copy.deepcopy(words)
++        parts=language_subchunks(row,words)
++        self.assertEqual([p['language'] for p in parts],['en','zh','en'])
++        self.assertEqual([p['text'] for p in parts],['kind','个','time'])
++        self.assertTrue(all(p['estimated_audio_partition'] for p in parts))
++        self.assertTrue(all(p['chunk_start']<p['chunk_end'] for p in parts))
++        self.assertEqual(parts[0]['chunk_start'],10.)
++        self.assertEqual(parts[-1]['chunk_end'],11.)
++        self.assertEqual(words,before)
++
++    def test_all_zero_or_reversed_anchors_partition_audio_without_word_times(self):
++        row=dict(id='a',text='hello 你好 bye',chunk_start=0.,chunk_end=2.)
++        for anchors in [[word(0,0,'hello'),word(0,0,'你好'),word(0,0,'bye')],
++                        [word(1,1.8,'hello'),word(.2,.3,'你好'),word(.1,.2,'bye')],
++                        [word(0,float('nan'),'hello'),word(0,0,'你好'),word(0,0,'bye')]]:
++            parts=language_subchunks(row,anchors)
++            self.assertTrue(all(p['estimated_audio_partition'] for p in parts))
++            self.assertTrue(all(p['chunk_start']<p['chunk_end'] for p in parts))
++            self.assertTrue(all(a['chunk_end']==b['chunk_start'] for a,b in zip(parts,parts[1:])))
++            self.assertTrue(all('words' not in p for p in parts))
++
++
++
++class SpeechRoutingTests(unittest.TestCase):
++    def test_mixed_speech_mfa_baseline_and_chunk_routing(self):
++        import json
++        import subprocess
++        import tempfile
++        with tempfile.TemporaryDirectory() as temporary:
++            root=Path(temporary);recordings=root/'recordings';recordings.mkdir()
++            def item(cid, text, lo):
++                return dict(id=cid,text=text,chunk=dict(id=cid,start=lo,end=lo+1,audio_path='/unused.wav',recording_id='r'))
++            (recordings/'r.json').write_text(json.dumps(dict(chunks=[item('en','hello',0),item('zh','你好',1),item('mixed','hello 你好',2)])))
++            (root/'mapping.json').write_text(json.dumps([dict(conversation_id='s',rover_speaker_1='r.json')]))
++            (root/'backchannels.json').write_text('{}')
++            subprocess.run([sys.executable,str(Path(__file__).resolve().parents[1]/'src/process_speeches.py'),
++                            '--recordings',str(recordings),'--mapping',str(root/'mapping.json'),
++                            '--english-backchannel-map',str(root/'backchannels.json'),'--output',str(root/'out')],
++                           check=True,stdout=subprocess.DEVNULL)
++            speech=json.loads((root/'out/speech_archive.json').read_text())[0]
++            self.assertEqual(speech['route'],'mfa')
++            self.assertEqual([r['route'] for r in speech['chunks']],['mfa','mfa','qwen-fa'])
++            baseline=json.loads(next((root/'out/route_inputs/mfa_recordings').glob('*.json')).read_text())
++            self.assertEqual(len(baseline['chunks']),3)
++
++class ReconciliationTests(unittest.TestCase):
++    def test_hybrid_recording_timestamps_and_recovered_mixed_chunk_stay_clean(self):
++        import gzip
++        import json
++        import subprocess
++        import tempfile
++        source=Path(__file__).resolve().parents[1]/'src'
++        with tempfile.TemporaryDirectory() as temporary:
++            root=Path(temporary);mfa=root/'mfa';(mfa/'batch_results').mkdir(parents=True)
++            speech=dict(speech_id='s',route='mfa',speaker_count=2,speakers={'speaker_1':['a'],'speaker_2':['b']},chunks=[
++                dict(id='a',text='hello 世界',start=10.,end=11.,languages=['en','zh'],speaker='speaker_1'),
++                dict(id='b',text='bye',start=20.,end=21.,languages=['en'],speaker='speaker_2')])
++            archive=root/'speech_archive.json';archive.write_text(json.dumps([speech]))
++            with gzip.open(mfa/'batch_results/b0000000.jsonl.gz','wt') as handle:
++                for cid,backend,lo in [('a','mfa-subchunks',10.),('b','mfa',20.)]:
++                    handle.write(json.dumps(dict(id=cid,backend=backend,words=[word(lo+.1,lo+.8)],issues=[]))+'\n')
++            subprocess.run([sys.executable,str(source/'reconcile_mfa.py'),'--speech-archive',str(archive),
++                            '--mfa-output',str(mfa),'--output',str(root/'reconciled')],check=True,stdout=subprocess.DEVNULL)
++            retained=json.loads(archive.read_text())[0]
++            self.assertEqual(retained['chunks'][0]['words'][0]['start'],10.1)
++            self.assertEqual(retained['chunks'][0]['fa_backend'],'mfa-subchunks')
++            subprocess.run([sys.executable,str(source/'anomaly_filter.py'),'--speech-archive',str(archive),
++                            '--output-data',str(root/'clean'),'--output-anomalies',str(root/'anomalies')],
++                           check=True,stdout=subprocess.DEVNULL)
++            summary=json.loads((root/'anomalies/anomaly_summary.json').read_text())
++            self.assertEqual(summary['clean_speeches'],1)
++            self.assertEqual(summary['anomalous_speeches'],0)
++
++class BenchmarkAuditTests(unittest.TestCase):
++    def test_audit_detects_budget_and_duration_violation(self):
++        import json
++        import tempfile
++        from benchmark_hybrid_fa import audit
++        with tempfile.TemporaryDirectory() as temporary:
++            root=Path(temporary)
++            row=dict(id='a',audio='x',text='hello',duration=1.,chunk_start=0.,chunk_end=1.,languages=['en'],
++                     backend='mfa',words=[word(.021,.1)],original_words=[word(0.,.1)],issues=[])
++            (root/'input_manifest.jsonl').write_text(json.dumps(row)+'\n')
++            (root/'alignment_predictions.jsonl').write_text(json.dumps(row)+'\n')
++            (root/'raw_qwen_predictions.jsonl').write_text('')
++            (root/'summary.json').write_text(json.dumps(dict(elapsed_seconds=1.,fallback_chunks=0,fallback_subchunks=0,
++                baseline_failed_chunks=0,timings_seconds=dict(baseline_mfa_seconds=1.,qwen_seconds=0.,fallback_mfa_seconds=0.))))
++            report=audit(root)
++            self.assertEqual(report['status'],'validation_failed')
++            self.assertEqual(report['validation_violations'],1)
++            self.assertIn('compression_constraint_violation',(root/'validation_failures.jsonl').read_text())
++
++if __name__ == '__main__': unittest.main()
+diff --git a/sz-fa/tests/test_hybrid_runner.py b/sz-fa/tests/test_hybrid_runner.py
+new file mode 100644
+index 0000000..1175598
+--- /dev/null
++++ b/sz-fa/tests/test_hybrid_runner.py
+@@ -0,0 +1,114 @@
++"""Integration checks with deterministic model substitutes (Qwen Python env)."""
++import copy
++import importlib.util
++import io
++import json
++from pathlib import Path
++import sys
++import tempfile
++from types import SimpleNamespace
++import unittest
++from unittest.mock import patch
++from contextlib import redirect_stdout
++
++sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
++HAS_AUDIO = importlib.util.find_spec('soxr') is not None and importlib.util.find_spec('soundfile') is not None
++
++
++@unittest.skipUnless(HAS_AUDIO, 'run in the Qwen Python environment for backend integration')
++class HybridRunnerTests(unittest.TestCase):
++    def test_collapsed_qwen_anchors_call_language_specific_mfa(self):
++        import run_hybrid_fa as engine
++        row=dict(id='mixed',text='kind 个 time',chunk_start=10.,chunk_end=11.,duration=1.,audio='a',channel=0,recording_id='r')
++        calls=[]
++        def fake_mfa(rows,output,args):
++            calls.append(copy.deepcopy(rows))
++            return {r['id']:dict(r,words=[dict(text=r['text'],start=r['chunk_start'],end=r['chunk_end'],source='mfa')]) for r in rows}
++        class FakeQwen:
++            def __init__(self,*a,**k):pass
++            def batch(self,rows,strict=False):
++                return [(([dict(text='kind',start=0.,end=.8),dict(text='个',start=.8,end=.8),dict(text='time',start=.8,end=.8)],'auto'),r) for r in rows]
++        with tempfile.TemporaryDirectory() as temporary:
++            output=Path(temporary);args=SimpleNamespace(checkpoint='fake',device='cpu',batch_size=2)
++            with patch.object(engine,'align_mfa',side_effect=fake_mfa),patch.object(engine,'QwenAligner',FakeQwen),patch.object(engine,'crop',side_effect=lambda r,p:dict(r,audio=str(p))),redirect_stdout(io.StringIO()):
++                report=engine.run([row],output,args)
++            result=engine.read_rows(output/'alignment_predictions.jsonl')[0]
++            self.assertEqual([r['mfa_language'] for r in calls[1]],['en','zh','en'])
++            self.assertEqual(result['backend'],'mfa-subchunks')
++            self.assertTrue(result['estimated_audio_partition'])
++            self.assertEqual(report['totals']['failed_chunks'],0)
++            self.assertTrue(all(w['source']=='mfa' for w in result['words']))
++
++    def test_qwen_only_on_mixed_chunk_zero_falls_back_and_replaces_baseline(self):
++        import run_hybrid_fa as engine
++        rows=[dict(id='en',text='hello',original_text='嗯',chunk_start=0.,chunk_end=1.,duration=1.,audio='a',channel=0,recording_id='r'),
++              dict(id='zh',text='你好',chunk_start=1.,chunk_end=2.,duration=1.,audio='a',channel=0,recording_id='r'),
++              dict(id='mixed',text='hello 你好 bye',chunk_start=10.,chunk_end=11.,duration=1.,audio='a',channel=0,recording_id='r')]
++        calls=[]; qwen_calls=[]
++        def fake_mfa(values, output, args):
++            calls.append(copy.deepcopy(values))
++            return {r['id']: dict(r,text=r.get('original_text',r['text']),words=[dict(text=r['text'],start=r['chunk_start']+.01,end=r['chunk_end']-.01,source='mfa')]) for r in values}
++        class FakeQwen:
++            def __init__(self,*args,**kwargs): pass
++            def batch(self,values,strict=False):
++                qwen_calls.extend(copy.deepcopy(values))
++                return [(([dict(text='hello',start=0.,end=.2),dict(text='你',start=.3,end=.3),
++                           dict(text='好',start=.3,end=.5),dict(text='bye',start=.6,end=.9)],'auto'),r) for r in values]
++        with tempfile.TemporaryDirectory() as temporary:
++            output=Path(temporary)
++            args=SimpleNamespace(checkpoint='fake',device='cpu',batch_size=2)
++            with patch.object(engine,'align_mfa',side_effect=fake_mfa), patch.object(engine,'QwenAligner',FakeQwen), \
++                 patch.object(engine,'crop',side_effect=lambda r,p:dict(r,audio=str(p),chunk_start=0.,chunk_end=r['duration'])), redirect_stdout(io.StringIO()):
++                report=engine.run(copy.deepcopy(rows),output,args)
++            final=engine.read_rows(output/'alignment_predictions.jsonl')
++            self.assertEqual(len(calls[0]),3)
++            self.assertEqual([r['id'] for r in qwen_calls],['mixed'])
++            self.assertEqual([r['mfa_language'] for r in calls[1]],['en','zh','en'])
++            self.assertEqual([r['backend'] for r in final],['mfa','mfa','mfa-subchunks'])
++            self.assertEqual(report['totals']['zero_duration_words'],0)
++            self.assertEqual(report['raw_qwen_zero_duration_words'],1)
++            self.assertEqual(report['totals']['failed_chunks'],0)
++            self.assertEqual(report['totals']['review_chunks'],0)
++            self.assertTrue(all(10. <= w['start'] < w['end'] <= 11. for w in final[-1]['words']))
++            self.assertEqual(final[-1]['text'],rows[-1]['text'])
++            self.assertEqual(final[0]['text'],rows[0]['text'])
++            self.assertEqual([r['language'] for r in final[-1]['language_subchunks']],['en','zh','en'])
++
++    def test_cpu_batches_run_independently_and_resume_from_cache(self):
++        import threading
++        import run_hybrid_fa as engine
++        barrier=threading.Barrier(2)
++        with tempfile.TemporaryDirectory() as temporary:
++            root=Path(temporary);model=root/'models/mfa-english';(model/'dictionary').mkdir(parents=True)
++            (model/'dictionary/english_us_arpa.dict').write_text('dummy')
++            (model/'english_us_arpa.zip').write_text('dummy')
++            args=SimpleNamespace(model_root=root/'models',mfa_jobs=1,mfa_batch_size=1,mfa_batch_workers=2,
++                                 mfa_python='unused',mfa_timeout=1)
++            rows=[dict(id=str(i),text='hello',chunk_start=float(i),chunk_end=float(i+1),duration=1.) for i in range(2)]
++            def fake_batch(batch,start,output,*args,**kwargs):
++                barrier.wait(timeout=5)
++                engine.write_rows(output/'batch_results/b0000000.jsonl.gz',[
++                    dict(r,words=[dict(text='hello',start=r['chunk_start'],end=r['chunk_end'])]) for r in batch])
++            with patch.object(engine,'run_batch',side_effect=fake_batch) as backend, redirect_stdout(io.StringIO()):
++                first=engine.align_mfa(copy.deepcopy(rows),root/'out',args)
++                second=engine.align_mfa(copy.deepcopy(rows),root/'out',args)
++            self.assertEqual(backend.call_count,2)
++            self.assertEqual(first,second)
++            self.assertEqual(set(first),{'0','1'})
++            args.mfa_python='different-runtime'
++            with self.assertRaisesRegex(ValueError,'resume input/config changed'):
++                engine.align_mfa(copy.deepcopy(rows),root/'out',args)
++
++    def test_custom_language_resources_require_matching_supplied_files(self):
++        import run_hybrid_fa as engine
++        with tempfile.TemporaryDirectory() as temporary:
++            root=Path(temporary);dictionary=root/'hindi.dict';acoustic=root/'hindi.zip'
++            dictionary.write_text('dummy');acoustic.write_text('dummy')
++            override={'hi':dict(dictionary=str(dictionary),acoustic_model=str(acoustic))}
++            selected=engine.resources('hi',root,override)
++            self.assertEqual(selected[:2],(dictionary,acoustic))
++            acoustic.unlink()
++            with self.assertRaisesRegex(ValueError,'missing MFA resource'):
++                engine.resources('hi',root,override)
++            with self.assertRaisesRegex(ValueError,'unsupported MFA language'):
++                engine.resources('hi',root)
+diff --git a/sz-fa/tests/test_hybrid_defaults.py b/sz-fa/tests/test_hybrid_defaults.py
+new file mode 100644
+index 0000000..98d6a05
+--- /dev/null
++++ b/sz-fa/tests/test_hybrid_defaults.py
+@@ -0,0 +1,122 @@
++"""Original entry points must use the shared hybrid policy by default."""
++import copy
++import importlib.util
++import json
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++import unittest
++from unittest.mock import patch
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0,str(ROOT/'pipeline'))
++sys.path.insert(0,str(ROOT/'sz-fa/src'))
++
++
++def load(path, name):
++    spec=importlib.util.spec_from_file_location(name,path)
++    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
++    return module
++
++
++class DefaultEntryTests(unittest.TestCase):
++    def test_both_original_clis_dispatch_to_hybrid_without_policy_flag(self):
++        scripts=[ROOT/'sz-fa/src/qwen3-fa+mfa/process.py',ROOT/'models/qwen3-fa-mfa/source/qwen3-fa+mfa/process.py']
++        for script in scripts:
++            code="""import sys,runpy
++sys.path.insert(0,sys.argv[1])
++import hybrid_bridge
++hybrid_bridge.cli_run=lambda args: print('HYBRID_DEFAULT:'+args.fa_policy)
++script=sys.argv[2]
++sys.argv=[script,'--input','unused.jsonl','--output','unused-output']
++runpy.run_path(script,run_name='__main__')
++"""
++            result=subprocess.run([sys.executable,'-c',code,str(ROOT/'sz-fa/src'),str(script)],text=True,capture_output=True)
++            self.assertEqual(result.returncode,0,result.stderr)
++            self.assertIn('HYBRID_DEFAULT:hybrid',result.stdout)
++
++    def test_v3_adapter_calls_shared_engine_and_preserves_errors(self):
++        adapter=load(ROOT/'models/qwen3-fa-mfa/final_script/adapter.py','test_default_adapter')
++        job=dict(checkpoint='unused',device=None,settings=dict(language='English'))
++        items=[dict(id='a',text='hello',chunk=dict(id='a',path='/unused.wav',recording_id='r',channel=0,start=10.,end=11.)),
++               dict(id='b',text='hello 世界',chunk=dict(id='b',path='/unused.wav',recording_id='r',channel=0,start=12.,end=13.))]
++        seen=[]
++        def fake(rows,out,**kwargs):
++            seen.extend(rows)
++            return [dict(rows[0],words=[dict(text='hello',start=10.1,end=10.9)],backend='mfa',issues=[]),
++                    dict(rows[1],words=[],backend='mfa-subchunks',issues=[],error='missing language resources')]
++        with patch.object(adapter,'run_rows',side_effect=fake):
++            obj=adapter.Adapter(job);result=obj.process_batch(items)
++        self.assertEqual([r['id'] for r in seen],['a','b'])
++        self.assertEqual(result[0]['fa_method'],'mfa_first_chunk_qwen')
++        self.assertEqual(result[0]['words'][0]['start'],10.1)
++        self.assertEqual(result[1]['_item_error'],'missing language resources')
++
++    def test_chinese_and_asian_adapters_inherit_new_default(self):
++        for filename,language in [('chinese_adapter.py','Chinese'),('multilingual_adapter.py','Japanese')]:
++            module=load(ROOT/'models/qwen3-fa-mfa/final_script'/filename,'test_'+filename[:-3])
++            obj=module.Adapter(dict(checkpoint='unused',device=None,settings=dict(language=language)))
++            self.assertEqual(obj.metrics['fa_method'],'mfa_first_chunk_qwen')
++
++    def test_v3_keeps_japanese_hint_for_kanji_only_chunks(self):
++        from hybrid_policy import chunk_languages
++        module=load(ROOT/'models/qwen3-fa-mfa/final_script/adapter.py','test_hint_adapter')
++        item=dict(id='ja',text='世界',chunk=dict(id='ja',path='/unused.wav',recording_id='r',channel=0,start=0.,end=1.))
++        def fake(rows,out,**kwargs):
++            self.assertEqual(chunk_languages(rows[0]),['ja'])
++            return [dict(rows[0],words=[dict(text='世界',start=0.,end=1.)],backend='mfa',issues=[],languages=['ja'])]
++        with patch.object(module,'run_rows',side_effect=fake):
++            value=module.Adapter(dict(checkpoint='unused',device=None,settings=dict(language='Japanese'))).process(item)
++        self.assertEqual(value['language'],'ja')
++
++    def test_recording_export_marks_infeasible_cross_batch_contact(self):
++        from audio_pipeline.hybrid_finalization import reconcile
++        values=[dict(text='x',fa_method='mfa_first_chunk_qwen',fa_backend='mfa',words=[dict(text='x',start=.1,end=.2)],chunk=dict(id='a',recording_id='r',channel=0,start=0.,end=.2)),
++                dict(text='y',fa_method='mfa_first_chunk_qwen',fa_backend='qwen-fa',words=[dict(text='y',start=.15,end=.3)],chunk=dict(id='b',recording_id='r',channel=0,start=.15,end=.3))]
++        result,report=reconcile(values)
++        self.assertIn('compression infeasible',result[0]['fa_error'])
++        self.assertGreater(report['failed_chunks'],0)
++        self.assertEqual(result[0]['words'],values[0]['words'])
++
++    def test_recording_export_repairs_contacts_across_batches(self):
++        from audio_pipeline.finalization import export_recordings
++        def item(uid,lo,hi,backend,words):
++            return dict(text='x',fa_method='mfa_first_chunk_qwen',fa_backend=backend,words=words,
++                fa_original_words=copy.deepcopy(words),chunk=dict(id=uid,recording_id='r',channel=0,start=lo,end=hi,start_sample=int(lo*16000)))
++        values=[item('a',0.,.2,'mfa',[dict(text='x',start=0.,end=.1),dict(text='y',start=.1,end=.2)]),
++                item('b',.185,.3,'qwen-fa',[dict(text='z',start=.185,end=.3)])]
++        before=copy.deepcopy(values)
++        with tempfile.TemporaryDirectory() as temp:
++            export_recordings({'r_c0':values},Path(temp),lambda **kwargs:None)
++            output=json.loads((Path(temp)/'r_c0.json').read_text())
++        self.assertEqual(values,before)
++        self.assertAlmostEqual(output['chunks'][0]['words'][0]['end'],.095)
++        self.assertAlmostEqual(output['chunks'][0]['words'][1]['start'],.095)
++        self.assertEqual(output['chunks'][1]['words'],before[1]['words'])
++        self.assertEqual(output['alignment_status'],'aligned')
++
++    def test_native_stage_wrapper_cannot_bypass_hybrid_adapter(self):
++        from audio_pipeline.stage_pipelines import enabled
++        job=dict(model='align',module=str(ROOT/'models/qwen3-fa-mfa/final_script/adapter.py'),allocation=dict(optimization=dict(stage_pipelines=dict(align=dict(enabled=True)))))
++        self.assertFalse(enabled(job))
++        job['module']=str(ROOT/'models/qwen3-fa-mfa/final_script/legacy_adapter.py')
++        self.assertTrue(enabled(job))
++
++    def test_physical_crop_origin_survives_language_fallback(self):
++        import soundfile as sf
++        from hybrid_bridge import audio_row
++        from hybrid_policy import language_subchunks
++        from run_hybrid_fa import crop
++        with tempfile.TemporaryDirectory() as temp:
++            root=Path(temp);audio=root/'clip.wav';sf.write(audio,[.01]*16000,16000)
++            for bounds in [(None,None),(0,16000)]:
++                row=audio_row(dict(id='a',audio=str(audio),text='hello 世界',channel=1,chunk_start=100.,chunk_end=101.,duration=1.,audio_start_sample=bounds[0],audio_end_sample=bounds[1]))
++                self.assertEqual(row['audio_time_origin'],100.)
++                self.assertEqual(row['audio_channel'],0)
++                parts=language_subchunks(row,[dict(text='hello',start=100.,end=100.4),dict(text='世界',start=100.6,end=101.)])
++                result=crop(parts[1],root/'out.wav')
++                self.assertAlmostEqual(sf.info(result['audio']).duration,.5)
++
++
++if __name__=='__main__':unittest.main()
+diff --git a/sz-fa/tests/fixtures/collapsed_qwen_anchors.json b/sz-fa/tests/fixtures/collapsed_qwen_anchors.json
+new file mode 100644
+index 0000000..d4157b9
+--- /dev/null
++++ b/sz-fa/tests/fixtures/collapsed_qwen_anchors.json
+@@ -0,0 +1,1396 @@
++[
++  {
++    "row": {
++      "id": "23e185861a5ccd928ae3bd67_c0_4261520_4271120",
++      "text": "oh eh what kind 个 time",
++      "chunk_start": 532.69,
++      "chunk_end": 533.89
++    },
++    "words": [
++      {
++        "text": "oh",
++        "start": 533.0100000000001,
++        "end": 533.0100000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "eh",
++        "start": 533.25,
++        "end": 533.33,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "what",
++        "start": 533.33,
++        "end": 533.4100000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "kind",
++        "start": 533.57,
++        "end": 533.6500000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "个",
++        "start": 533.6500000000001,
++        "end": 533.6500000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "time",
++        "start": 533.6500000000001,
++        "end": 533.6500000000001,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "515c045f55dfcc73577a89ca_c0_4652400_4660960",
++      "text": "हम hmm हम म",
++      "chunk_start": 581.55,
++      "chunk_end": 582.62
++    },
++    "words": [
++      {
++        "text": "हम",
++        "start": 581.79,
++        "end": 582.1099999999999,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hmm",
++        "start": 582.1099999999999,
++        "end": 582.1099999999999,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "हम",
++        "start": 582.1099999999999,
++        "end": 582.1099999999999,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "म",
++        "start": 582.1099999999999,
++        "end": 582.1099999999999,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "7f8cb9101fb30706544d765f_c0_2003520_2011760",
++      "text": "i eh and 是 is really",
++      "chunk_start": 250.44,
++      "chunk_end": 251.47
++    },
++    "words": [
++      {
++        "text": "i",
++        "start": 250.44,
++        "end": 250.76,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "eh",
++        "start": 250.76,
++        "end": 251.4,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "and",
++        "start": 251.4,
++        "end": 251.4,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "是",
++        "start": 251.4,
++        "end": 251.4,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "is",
++        "start": 251.4,
++        "end": 251.4,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "really",
++        "start": 251.4,
++        "end": 251.4,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "d86efad5ed46453d2bfc6efe_c0_2622880_2633600",
++      "text": "म hmm म",
++      "chunk_start": 327.86,
++      "chunk_end": 329.2
++    },
++    "words": [
++      {
++        "text": "म",
++        "start": 328.1,
++        "end": 328.58000000000004,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hmm",
++        "start": 328.58000000000004,
++        "end": 328.58000000000004,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "म",
++        "start": 328.58000000000004,
++        "end": 328.58000000000004,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "0c9dc71283080b5b927af4d6_c0_47454240_47491680",
++      "text": "hmm ss 了 hmm",
++      "chunk_start": 988.63,
++      "chunk_end": 989.41
++    },
++    "words": [
++      {
++        "text": "hmm",
++        "start": 988.71,
++        "end": 988.79,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "ss",
++        "start": 988.95,
++        "end": 988.95,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "了",
++        "start": 988.95,
++        "end": 988.95,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hmm",
++        "start": 988.95,
++        "end": 989.03,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "19123b88b962dba4b67c4699_c0_53754240_53820000",
++      "text": "um i 世 hmm hmm hmm",
++      "chunk_start": 1119.88,
++      "chunk_end": 1121.25
++    },
++    "words": [
++      {
++        "text": "um",
++        "start": 1120.2,
++        "end": 1120.2,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "i",
++        "start": 1120.3600000000001,
++        "end": 1120.3600000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "世",
++        "start": 1120.3600000000001,
++        "end": 1120.3600000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hmm",
++        "start": 1120.3600000000001,
++        "end": 1120.8400000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hmm",
++        "start": 1120.8400000000001,
++        "end": 1120.8400000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hmm",
++        "start": 1120.8400000000001,
++        "end": 1120.8400000000001,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "72ebd839380a098bc17f81d0_c0_98497920_98595840",
++      "text": "s 诶嘿嘿嘿 hahaha hey",
++      "chunk_start": 2052.04,
++      "chunk_end": 2054.08
++    },
++    "words": [
++      {
++        "text": "s",
++        "start": 2052.36,
++        "end": 2053.64,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "诶",
++        "start": 2053.64,
++        "end": 2053.64,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "嘿",
++        "start": 2053.64,
++        "end": 2053.64,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "嘿",
++        "start": 2053.64,
++        "end": 2053.64,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "嘿",
++        "start": 2053.64,
++        "end": 2053.64,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hahaha",
++        "start": 2053.64,
++        "end": 2053.64,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hey",
++        "start": 2053.64,
++        "end": 2053.64,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "817615693e7f3375b2b8c903_c0_57959040_58020960",
++      "text": "म um म",
++      "chunk_start": 1207.48,
++      "chunk_end": 1208.77
++    },
++    "words": [
++      {
++        "text": "म",
++        "start": 1207.8,
++        "end": 1208.3600000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "um",
++        "start": 1208.3600000000001,
++        "end": 1208.3600000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "म",
++        "start": 1208.3600000000001,
++        "end": 1208.3600000000001,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "b634d46ea73d2b22c13699ba_c0_143460960_143539680",
++      "text": "hmm-hmm-hmm h 唢 hahaha",
++      "chunk_start": 2988.77,
++      "chunk_end": 2990.41
++    },
++    "words": [
++      {
++        "text": "hmmhmmhmm",
++        "start": 2989.09,
++        "end": 2989.97,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "h",
++        "start": 2989.97,
++        "end": 2989.97,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "唢",
++        "start": 2989.97,
++        "end": 2989.97,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hahaha",
++        "start": 2989.97,
++        "end": 2989.97,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "dcfa298842453cd4e3d793ee_c0_277219680_277301760",
++      "text": "hey hey iandandnd 吗 hehehehe",
++      "chunk_start": 5775.41,
++      "chunk_end": 5777.12
++    },
++    "words": [
++      {
++        "text": "hey",
++        "start": 5775.73,
++        "end": 5776.45,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hey",
++        "start": 5776.45,
++        "end": 5776.45,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "iandandnd",
++        "start": 5776.45,
++        "end": 5776.69,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "吗",
++        "start": 5776.69,
++        "end": 5776.69,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hehehehe",
++        "start": 5776.69,
++        "end": 5776.69,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "826a14476a26563079892914_c0_27755217_27806814",
++      "text": "म um म",
++      "chunk_start": 629.37,
++      "chunk_end": 630.54
++    },
++    "words": [
++      {
++        "text": "म",
++        "start": 629.69,
++        "end": 630.09,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "um",
++        "start": 630.09,
++        "end": 630.09,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "म",
++        "start": 630.09,
++        "end": 630.09,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "7056bfb4d725d05210696432_c0_8421120_8524800",
++      "text": "hmm i 了 hm hm hm",
++      "chunk_start": 175.44,
++      "chunk_end": 177.6
++    },
++    "words": [
++      {
++        "text": "hmm",
++        "start": 175.92,
++        "end": 176.07999999999998,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "i",
++        "start": 176.4,
++        "end": 176.56,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "了",
++        "start": 176.56,
++        "end": 176.56,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hm",
++        "start": 176.56,
++        "end": 176.56,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hm",
++        "start": 176.56,
++        "end": 176.56,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hm",
++        "start": 176.56,
++        "end": 176.56,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "002459b342965d0e868571fa_c0_14541600_14604960",
++      "text": "म um म",
++      "chunk_start": 302.95,
++      "chunk_end": 304.27
++    },
++    "words": [
++      {
++        "text": "म",
++        "start": 303.34999999999997,
++        "end": 303.83,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "um",
++        "start": 303.83,
++        "end": 303.83,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "म",
++        "start": 303.83,
++        "end": 303.83,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "075bb095487e43328f63b5e4_c0_457440_531840",
++      "text": "re eh we 是 those tours",
++      "chunk_start": 19.06,
++      "chunk_end": 22.16
++    },
++    "words": [
++      {
++        "text": "re",
++        "start": 19.38,
++        "end": 19.7,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "eh",
++        "start": 19.7,
++        "end": 19.7,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "we",
++        "start": 20.5,
++        "end": 20.66,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "是",
++        "start": 20.66,
++        "end": 20.66,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "those",
++        "start": 20.66,
++        "end": 20.66,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "tours",
++        "start": 20.66,
++        "end": 20.66,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "0a6781dc449b94fa9ed64d38_c0_1336080_1362240",
++      "text": "um hss 了 uh huh",
++      "chunk_start": 55.67,
++      "chunk_end": 56.76
++    },
++    "words": [
++      {
++        "text": "um",
++        "start": 55.99,
++        "end": 56.07,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hss",
++        "start": 56.15,
++        "end": 56.31,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "了",
++        "start": 56.31,
++        "end": 56.31,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "uh",
++        "start": 56.31,
++        "end": 56.31,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "huh",
++        "start": 56.31,
++        "end": 56.31,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "22110b49166077757373ff77_c0_2900400_2930160",
++      "text": "um hsss 了 uh huh",
++      "chunk_start": 120.85,
++      "chunk_end": 122.09
++    },
++    "words": [
++      {
++        "text": "um",
++        "start": 121.16999999999999,
++        "end": 121.16999999999999,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hsss",
++        "start": 121.64999999999999,
++        "end": 121.64999999999999,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "了",
++        "start": 121.64999999999999,
++        "end": 121.64999999999999,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "uh",
++        "start": 121.64999999999999,
++        "end": 121.64999999999999,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "huh",
++        "start": 121.64999999999999,
++        "end": 121.64999999999999,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "3fc90efd5a06eb09e0cb6552_c0_2854320_3304320",
++      "text": "ha ha ha ha ha the 哈啊哈哈哈哈啊哈哈哈哈啊哈哈哈哈啊哈哈哈哈啊哈哈哈哈啊哈哈哈哈",
++      "chunk_start": 118.93,
++      "chunk_end": 137.68
++    },
++    "words": [
++      {
++        "text": "ha",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "ha",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "ha",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "ha",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "ha",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "the",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "啊",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "啊",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "啊",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "啊",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "啊",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "啊",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "哈",
++        "start": 118.93,
++        "end": 118.93,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "4b0656826c73ca34be0fdd0a_c0_7820400_7864320",
++      "text": "eh well 呃",
++      "chunk_start": 325.85,
++      "chunk_end": 327.68
++    },
++    "words": [
++      {
++        "text": "eh",
++        "start": 326.17,
++        "end": 326.17,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "well",
++        "start": 326.65000000000003,
++        "end": 327.69,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "呃",
++        "start": 327.69,
++        "end": 327.69,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "5d38c2790177ed5caac44674_c0_2278080_2308800",
++      "text": "हम hmm-hmm म",
++      "chunk_start": 94.92,
++      "chunk_end": 96.2
++    },
++    "words": [
++      {
++        "text": "हम",
++        "start": 95.24,
++        "end": 95.72,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hmmhmm",
++        "start": 95.72,
++        "end": 95.72,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "म",
++        "start": 95.72,
++        "end": 95.72,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "7e1234a6367ad2f59bc0728e_c0_5101440_5130000",
++      "text": "welcome eh but 不 not sure",
++      "chunk_start": 212.56,
++      "chunk_end": 213.75
++    },
++    "words": [
++      {
++        "text": "welcome",
++        "start": 213.12,
++        "end": 213.36,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "eh",
++        "start": 213.44,
++        "end": 213.52,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "but",
++        "start": 213.52,
++        "end": 213.52,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "不",
++        "start": 213.52,
++        "end": 213.52,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "not",
++        "start": 213.52,
++        "end": 213.52,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "sure",
++        "start": 213.52,
++        "end": 213.52,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "aac1ccbc15b38b93c04d0507_c0_5855280_5878080",
++      "text": "hey i 了吗 hahaha",
++      "chunk_start": 243.97,
++      "chunk_end": 244.92
++    },
++    "words": [
++      {
++        "text": "hey",
++        "start": 244.29,
++        "end": 244.37,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "i",
++        "start": 244.45,
++        "end": 244.53,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "了",
++        "start": 244.53,
++        "end": 244.53,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "吗",
++        "start": 244.53,
++        "end": 244.53,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hahaha",
++        "start": 244.53,
++        "end": 244.60999999999999,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "ab07ece10f196fd2f389f7e1_c0_3120720_3141600",
++      "text": "um meanthere 添 uh huh",
++      "chunk_start": 130.03,
++      "chunk_end": 130.9
++    },
++    "words": [
++      {
++        "text": "um",
++        "start": 130.19,
++        "end": 130.59,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "meanthere",
++        "start": 130.59,
++        "end": 130.59,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "添",
++        "start": 130.59,
++        "end": 130.59,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "uh",
++        "start": 130.59,
++        "end": 130.59,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "huh",
++        "start": 130.59,
++        "end": 130.59,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "ad5aa32117c3479fc7da46da_c0_2911920_2955120",
++      "text": "um yeah 相 hmm uh huh",
++      "chunk_start": 121.33,
++      "chunk_end": 123.13
++    },
++    "words": [
++      {
++        "text": "um",
++        "start": 121.64999999999999,
++        "end": 122.05,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "yeah",
++        "start": 122.21,
++        "end": 122.61,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "相",
++        "start": 122.61,
++        "end": 122.61,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hmm",
++        "start": 122.61,
++        "end": 122.69,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "uh",
++        "start": 122.77,
++        "end": 122.77,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "huh",
++        "start": 122.77,
++        "end": 122.77,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "adf60cb67f6a4adc746aafa1_c0_3471360_3508800",
++      "text": "heh heh and 了吗 hahaha",
++      "chunk_start": 144.64,
++      "chunk_end": 146.2
++    },
++    "words": [
++      {
++        "text": "heh",
++        "start": 144.95999999999998,
++        "end": 145.6,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "heh",
++        "start": 145.6,
++        "end": 145.6,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "and",
++        "start": 145.6,
++        "end": 145.6,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "了",
++        "start": 145.6,
++        "end": 145.6,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "吗",
++        "start": 145.6,
++        "end": 145.6,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hahaha",
++        "start": 145.6,
++        "end": 145.76,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "c8cee30adc7aeb7374a94f9a_c0_231360_259440",
++      "text": "हम म um म",
++      "chunk_start": 9.64,
++      "chunk_end": 10.81
++    },
++    "words": [
++      {
++        "text": "हम",
++        "start": 9.96,
++        "end": 10.040000000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "म",
++        "start": 10.040000000000001,
++        "end": 10.280000000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "um",
++        "start": 10.280000000000001,
++        "end": 10.280000000000001,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "म",
++        "start": 10.280000000000001,
++        "end": 10.280000000000001,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "d4209ae4164e911efd5d553b_c0_2489280_2520720",
++      "text": "um n 了 hmm",
++      "chunk_start": 103.72,
++      "chunk_end": 105.03
++    },
++    "words": [
++      {
++        "text": "um",
++        "start": 104.03999999999999,
++        "end": 104.44,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "n",
++        "start": 104.44,
++        "end": 104.6,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "了",
++        "start": 104.6,
++        "end": 104.6,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hmm",
++        "start": 104.6,
++        "end": 104.6,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "e474713bf5290d1293eda8f9_c0_179280_204240",
++      "text": "um in 应 hmm",
++      "chunk_start": 7.47,
++      "chunk_end": 8.51
++    },
++    "words": [
++      {
++        "text": "um",
++        "start": 7.79,
++        "end": 7.949999999999999,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "in",
++        "start": 8.43,
++        "end": 8.43,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "应",
++        "start": 8.43,
++        "end": 8.43,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "hmm",
++        "start": 8.43,
++        "end": 8.43,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "e53703b349a067679126f193_c0_3684960_3711840",
++      "text": "hey s 嘉 yeah",
++      "chunk_start": 153.54,
++      "chunk_end": 154.66
++    },
++    "words": [
++      {
++        "text": "hey",
++        "start": 153.85999999999999,
++        "end": 153.94,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "s",
++        "start": 154.01999999999998,
++        "end": 154.1,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "嘉",
++        "start": 154.1,
++        "end": 154.1,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "yeah",
++        "start": 154.1,
++        "end": 154.1,
++        "source": "qwen-fa"
++      }
++    ]
++  },
++  {
++    "row": {
++      "id": "f19dfa232f8c8c70271092c1_c0_751200_893280",
++      "text": "nah eh i just could have you know 能 could have passed on a business idea made up a business idea",
++      "chunk_start": 31.3,
++      "chunk_end": 37.22
++    },
++    "words": [
++      {
++        "text": "nah",
++        "start": 31.62,
++        "end": 31.86,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "eh",
++        "start": 32.42,
++        "end": 32.42,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "i",
++        "start": 32.42,
++        "end": 32.42,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "just",
++        "start": 32.42,
++        "end": 32.74,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "could",
++        "start": 32.74,
++        "end": 32.9,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "have",
++        "start": 32.9,
++        "end": 32.980000000000004,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "you",
++        "start": 32.980000000000004,
++        "end": 33.06,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "know",
++        "start": 33.06,
++        "end": 33.46,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "能",
++        "start": 33.46,
++        "end": 33.46,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "could",
++        "start": 33.46,
++        "end": 33.7,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "have",
++        "start": 33.7,
++        "end": 33.78,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "passed",
++        "start": 33.78,
++        "end": 34.1,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "on",
++        "start": 34.1,
++        "end": 34.18,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "a",
++        "start": 34.18,
++        "end": 34.26,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "business",
++        "start": 34.26,
++        "end": 34.660000000000004,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "idea",
++        "start": 34.660000000000004,
++        "end": 35.38,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "made",
++        "start": 35.38,
++        "end": 35.7,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "up",
++        "start": 35.7,
++        "end": 35.86,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "a",
++        "start": 35.86,
++        "end": 35.86,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "business",
++        "start": 35.86,
++        "end": 36.26,
++        "source": "qwen-fa"
++      },
++      {
++        "text": "idea",
++        "start": 36.26,
++        "end": 36.74,
++        "source": "qwen-fa"
++      }
++    ]
++  }
++]
+diff --git a/docs/fa_mfa_first_patch_20261130.md b/docs/fa_mfa_first_patch_20261130.md
+new file mode 100644
+index 0000000..1694742
+--- /dev/null
++++ b/docs/fa_mfa_first_patch_20261130.md
+@@ -0,0 +1,51 @@
++# MFA-first FA 默认补丁（2026-11-30）
++
++补丁文件为 [`patches/mfa_first_chunk_qwen.patch`](../patches/mfa_first_chunk_qwen.patch)，基线提交为 `80716a0ff5de98202919b98dc09b45e9e0be7d9a`。应用方法及 SHA256 清单见 [`patches/README.md`](../patches/README.md) 和 [`mfa_first_chunk_qwen.manifest.json`](../patches/mfa_first_chunk_qwen.manifest.json)。当前工作区已经包含补丁，应用命令用于另一份干净原始仓库。
++
++## 默认入口和实现
++
++以下入口统一使用 `sz-fa/src/run_hybrid_fa.py`，不需要添加开关：
++
++- `sz-fa/run_fa_pipeline.py`
++- `sz-fa/src/qwen3-fa+mfa/process.py --input ... --output ...`
++- `models/qwen3-fa-mfa/source/qwen3-fa+mfa/process.py --input ... --output ...`
++- V3 `align` 的 `adapter.py`、`chinese_adapter.py`、`multilingual_adapter.py`
++
++共享兼容层是 `sz-fa/src/hybrid_bridge.py`，语言分段和压缩算法是 `sz-fa/src/hybrid_policy.py`。旧 CLI 仅在显式 `--fa-policy legacy` 时使用原 Qwen-first 修句逻辑；V3 对照模块为 `legacy_adapter.py`。低层纯 Qwen 组件保留独立用途。
++
++## 处理逻辑
++
++1. 所有非空 chunk 先跑对应主语言 MFA。
++2. 扫描每个 chunk 的文本和语言证据，仅多语言 chunk 使用 Qwen FA 替换 MFA 基线。不同单语言 chunk 组成的多语言 speech 不会整体送入 Qwen。
++3. Qwen 出现零时长词时，按其词序列划分连续语言子 chunk，分别使用正确的语言 MFA，再拼回原 chunk。
++4. 若 Qwen 锚点重合、倒序或非有限，不能切出正时长子段，则按各语言段的字母/数字字符数比例重新分配整个 chunk 的音频裁剪范围，并继续调用语言 MFA。记录 `language_partition_method=text_weighted_after_invalid_qwen_anchors` 和 `estimated_audio_partition=true`。这只是估计音频裁剪边界，最终词时间仍由 MFA 生成。
++5. 插入结果固定；相邻正常 MFA 词先缩短接触端点，必要时移动另一端点，并向外传播。间隙优先吸收位移，不设固定邻词数量。每个端点相对原始词最多移动 20 ms，每词至少保留原时长的 90%，同时满足自身 chunk 边界。不可行时明确失败。
++
++本版仍会报告缺失语言资源、MFA 无词区间及不可行边界；不能把“进入 MFA 回退”当作“最终对齐成功”。估计分区的来源会保留在输出中。
++
++## 兼容和输出
++
++保留原 CLI 的 `--input`/`--output` 及标准导出格式，兼容完整录音和带全局偏移的物理裁剪 WAV。内部时间戳统一使用 recording 坐标，物理音频原点通过 `audio_time_origin` 显式传递；reconcile 不再重复添加偏移。
++
++V3 保留 `{text, chunk, words}`，增加 `fa_*` 审计字段；失败结果通过 `_item_error` 交给 worker 记录。V3 原生 Qwen-only stage wrapper 不再绕过默认 adapter。录音导出统一处理跨批次接触，以 `align/recordings/*.json` 为最终录音级时间轴，单条 worker 结果是录音拼接前版本。
++
++缓存指纹包含共享实现、语言 adapters 和录音边界处理代码，防止复用旧算法结果。英文、中文、日文、韩文、泰文、越南文资源按语言选择，其他资源可显式提供；模型权重、MFA 环境和字典不放进代码补丁。
++
++## 验证结果
++
++- 31 项测试全部通过，包括 29 个真实锚点失败案例的切分回归、默认入口分发、跨批次传播、不可行边界、日文汉字提示及物理裁音频原点。
++- 补丁在干净基线上通过 `git apply --check`、实际应用和全部 31 项测试。无关 ASR/ROVER 工作区改动没有打入补丁。
++- 两个旧 CLI 和 V3 默认 adapter 使用真实英语音频、CPU MFA 冒烟测试通过，输出为 `mfa_first_chunk_qwen`，词时间保持源录音坐标。
++- GPU 2 实测 34 个样本：1 个单语言对照、4 个多语言对照、原 29 个锚点失败案例；33 个多语言 chunk 实际调用 Qwen，5 个对照全部成功。
++- 原 29 个案例全部进入 MFA 子段回退，13 个最终成功；剩余 16 个为 7 个缺 Hindi 资源、9 个 MFA 未返回词区间。此次真实 Qwen 输出中 25 个使用估计音频分区，其余锚点有效。
++- 共 18 个成功、16 个明确失败；成功结果零时长词为 0，时间戳/压缩审计违规为 0。小样本 FA 耗时约 203 秒，包含模型加载和多次 MFA 启动，不能作为全量吞吐估计。
++
++本机验证记录保存在仓库相邻 `temp/` 目录：
++
++- `hybrid_default_patch_tests.log`
++- `hybrid_patch_clean_apply_20261130/tests.log`
++- `hybrid_default_smoke_20261130/report.json`
++- `hybrid_default_qwen_validation_20261130/validation_summary.json`
++- `hybrid_default_qwen_validation_20261130/results/benchmark_report.json`
++
++本轮没有重跑全量数据，也没有覆盖原 FA 或 annotation 产物。用户要求停止的四卡 annotation、自动重启、进度和收尾进程均已停止；GPU 2 验证随后结束，四张 GPU 已释放。
+diff --git a/patches/README.md b/patches/README.md
+new file mode 100644
+index 0000000..95127e1
+--- /dev/null
++++ b/patches/README.md
+@@ -0,0 +1,27 @@
++# 默认 MFA-first FA 补丁
++
++`mfa_first_chunk_qwen.patch` 基于提交 `80716a0ff5de98202919b98dc09b45e9e0be7d9a`，包括完整混合逻辑、原入口默认接入、旧逻辑显式对照入口、边界压缩和锚点失效回退、测试与组件说明。所需的 Qwen `auto` 语言支持一起包含在补丁中。没有包含无关 ASR/ROVER 工作区改动、模型权重、环境或运行结果。
++
++当前仓库已应用这些源码变更。在另一份干净原始仓库的根目录执行：
++
++```bash
++git apply --check /path/to/mfa_first_chunk_qwen.patch
++git apply /path/to/mfa_first_chunk_qwen.patch
++PYTHONDONTWRITEBYTECODE=1 /path/to/qwen-python -m unittest discover \
++  -s sz-fa/tests -p 'test_hybrid*.py' -v
++```
++
++默认调用覆盖：
++
++- `sz-fa/run_fa_pipeline.py`
++- `sz-fa/src/qwen3-fa+mfa/process.py --input ... --output ...`
++- `models/qwen3-fa-mfa/source/qwen3-fa+mfa/process.py --input ... --output ...`
++- V3 `align` 的 English、Chinese 和 multilingual adapters
++
++它们使用同一份 `sz-fa/src/run_hybrid_fa.py`。原低层纯 Qwen 组件仍可独立使用。原 Qwen-first 修句模式需要旧 CLI 显式传入 `--fa-policy legacy`，或 V3 显式选择 `legacy_adapter.py`。
++
++Qwen 环境需要 soundfile、soxr 及原 Qwen 依赖；MFA Python、各语言字典/声学模型和 Qwen checkpoint 按现有外部资源配置提供。缺失语言模型和无法对齐的短音频仍会明确失败。估计的语言音频切分只用于 MFA 裁剪，最终词时间由 MFA 给出。
++
++V3 录音级输出会统一处理跨批次边界，以 `align/recordings/*.json` 为最终录音时间轴；单条 worker 输出为录音拼接前的结果。FA 缓存指纹包含共享实现，避免将旧 Qwen-first 缓存当作本版结果。
++
++补丁已在干净基线完成应用与 31 项回归测试；两个原 CLI 和 V3 adapter 已完成真实 CPU MFA 冒烟测试。GPU Qwen 验证结果另保存在本机 `temp/hybrid_default_qwen_validation_20261130/`。
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -6,7 +6,9 @@
+ sz-fa/run_fa_pipeline.py
+ ```
+ 
+-它把上游 V3 的录音级结果恢复为一个 speech 一个 JSON 记录，再根据整个 speech 的语言集合选择 MFA 或 Qwen Forced Aligner，最后回收失败块、生成可交付数据，并把异常 speech 单独保存供复核。
++它把上游 V3 的录音级结果恢复为一个 speech 一个 JSON 记录。默认 FA 采用所有 chunk 先 MFA、仅多语言 chunk 用 Qwen 替换的混合逻辑；Qwen 零时长词按语言子 chunk 回退 MFA，最后统一检查边界、回收失败块并生成可交付数据。
++
++补丁基线、默认入口、兼容方式和验证结果见 [FA 补丁说明](docs/fa_mfa_first_patch_20261130.md)，可分发补丁及应用步骤见 [patches/README.md](patches/README.md)。
+ 
+ ## 处理范围
+ 
+@@ -24,13 +26,15 @@
+   -> ASR3
+   -> ROVER
+   -> speech 级聚合与语言判断
+-  -> MFA 或 Qwen FA
++  -> 所有 chunk 先 MFA，多语言 chunk 用 Qwen 替换
++  -> Qwen 零时长/失效锚点按语言子 chunk 回退 MFA
++  -> 20 ms / 90% 约束下统一拼接
+   -> FA 失败块回收
+   -> 异常筛选
+   -> fa_data/ 与 fa_anomalies/
+ ```
+ 
+-上游阶段仍按录音 chunk 工作。FA 阶段通过 `Mapping_with_rover/*_with_rover_manifest.json` 将两个 speaker 的 ROVER 结果合并为一个 speech，因此最终的路由单位是 speech，而不是单个 chunk。
++上游阶段仍按录音 chunk 工作。FA 阶段通过 `Mapping_with_rover/*_with_rover_manifest.json` 将两个 speaker 的 ROVER 结果合并为一个 speech，speech 保留组织和导出结构，FA 后端选择单位是单个 chunk。
+ 
+ 每个 speech 会保留：
+ 
+@@ -64,10 +68,10 @@
+   --resources config/resources.v3.2gpu.yaml
+ ```
+ 
+-混合语言 speech 才需要 Qwen FA。默认 checkpoint 是：
+-
+-```text
+-models/qwen3-asr/checkpoints/Qwen3-ForcedAligner-0.6B
++单个 chunk 检测到多语言时才需要 Qwen FA。默认 checkpoint 是：
++
++```text
++sz-fa/models/qwen3-forced-aligner/checkpoints
+ ```
+ 
+ 可显式覆盖 Qwen 环境、checkpoint、设备和 batch size：
+@@ -111,7 +115,7 @@
+ | `--mfa-python` | `models/mfa/bin/python` | MFA 运行时 Python |
+ | `--mfa-jobs` | `32` | 每个 MFA batch 的并行 job 数 |
+ | `--mfa-timeout` | `14400` 秒 | 单个 MFA batch 超时 |
+-| `--qwen-checkpoint` | `models/qwen3-asr/checkpoints/Qwen3-ForcedAligner-0.6B` | Qwen FA checkpoint |
++| `--qwen-checkpoint` | `sz-fa/models/qwen3-forced-aligner/checkpoints` | Qwen FA checkpoint |
+ | `--qwen-python` | `$QWEN_PYTHON`，否则集群 qwen 环境 | Qwen FA Python |
+ | `--qwen-device` | `cuda:0` | Qwen FA 设备 |
+ | `--qwen-batch-size` | `4` | Qwen FA 推理 batch size |
+@@ -190,13 +194,14 @@
+ `run_fa_pipeline.py` 和 `process_speeches.py`；只有经过语言标记且含英文的 chunk
+ 才会调用词表。
+ 
+-语言集合在 speech 级合并：
++语言集合保留在 speech 级供审计；所有 chunk 进入 MFA 基线输入，并逐 chunk 决定替换后端：
+ 
+ ```python
+-route = "qwen-fa" if len(speech_languages) > 1 else "mfa"
+-```
+-
+-因此，同一个混合语言 speech 的所有 chunk 都进入 Qwen FA；单语言 speech 的所有 chunk 都进入 MFA。路由只在 speech 级决定，不会因为某一个 chunk 的语言不同而拆成两条后端。
++speech_route = "mfa"
++chunk_route = "qwen-fa" if len(chunk_languages) > 1 else "mfa"
++```
++
++多个单语言 chunk 组成的多语言 speech 不会整体送入 Qwen。Qwen 子段切分失败时重新估计音频分区，再由对应语言 MFA 产生最终词时间，详细规则见补丁说明。
+ 
+ ## 各阶段说明
+ 
+@@ -231,11 +236,11 @@
+ - 为 chunk 保存 speaker、语言证据、语言集合和原始 chunk 信息；
+ - 在英文标签确认后修正英文 backchannel 映射；
+ - 识别乱码文本；
+-- 为 MFA 或 Qwen 物化所需的 WAV；
+-- 生成 MFA JSON 输入和 Qwen JSONL 输入；
++- 将全部 chunk 写入 MFA 基线输入；
++- 由混合 runner 按需裁剪多语言 chunk 的 Qwen 音频；
+ - 生成 speech 级 summary 和乱码重跑计划。
+ 
+-### 3. 纯语言 speech：MFA
++### 3. 全部 chunk 的 MFA 基线
+ 
+ MFA 由 `sz-fa/src/run_recordings_mfa.py` 调用，底层实现是 `sz-fa/src/mfa/process.py`，运行在 CPU。wrapper 会：
+ 
+@@ -255,21 +260,15 @@
+ models/mfa-english/english_us_arpa.zip
+ ```
+ 
+-中文、日文、韩文、泰文和越南文需要对应的 dictionary、acoustic model、tokenizer 和语言 adapter。`run_fa_pipeline.py` 的纯 MFA 默认参数不会自动按 speech 语言替换资源；非英文数据应在运行前确认资源配置，或单独调用 `run_recordings_mfa.py` 指定 `--dictionary`、`--acoustic-model` 和必要的 `--mfa-language`。
+-
+-### 4. 混合语言 speech：Qwen FA
+-
+-Qwen 路由由 `sz-fa/src/qwen3-fa/process.py` 执行。speech 聚合阶段为每个 chunk 生成精确裁剪的 WAV，并在 `qwen_fa_input.jsonl` 中保留：
+-
+-- chunk ID 和 speech ID；
+-- speaker；
+-- 裁剪 WAV 路径；
+-- ASR 文本；
+-- `chunk_start`、`chunk_end`；
+-- 原始 recording 坐标；
+-- 单语言提示或 `auto`。
+-
+-Qwen 输出保留 chunk 本地坐标；`reconcile_mfa.py` 会按原始 chunk 起点转换回 recording 坐标。Qwen 会审计：非有限时间、零时长、负时长、越界、非单调和重叠词，并将错误写入 `error_stats.json`、`unresolved.json` 和预测 JSONL。
++混合 runner 按 chunk 语言自动选择英文、中文、日文、韩文、泰文或越南文的字典和声学模型；多语言基线使用主语言。可通过 `--mfa-resource-config` 显式提供其他语言资源。缺少模型时明确失败。
++
++### 4. 多语言 chunk 的 Qwen 替换和 MFA 回退
++
++由 `sz-fa/src/run_hybrid_fa.py` 统一执行：Qwen 对多语言 chunk 对齐，正常结果替换该 chunk 的 MFA 基线。出现零时长词时，根据 Qwen 词序列划分连续语言子段，每段使用正确语言 MFA。若时间锚点重合、倒序或非有限，则按各语言段文本长度比例分配音频裁剪范围，标记 `estimated_audio_partition=true`，最终词时间仍由 MFA 生成。
++
++插入结果固定，邻接 MFA 词按需传播压缩：单端点最多移动 20 ms、每词至少保留原时长的 90%，优先消耗间隙，同时遵守各词自己的 chunk 边界。不能满足时明确失败。V3 adapter 在录音导出时再次处理跨批次接触。
++
++最终输出统一使用 recording 坐标；reconcile 不再重复叠加 chunk 偏移。多语言和已经修复的原始 Qwen 零时长词不会单独导致最终异常。
+ 
+ ### 5. 乱码文本重跑
+ 
+@@ -328,8 +327,7 @@
+ - `zero_duration_word`：词时间戳为零时长；
+ - `asr_messy_code`：乱码仍存在或被标记为乱码；
+ - `only_one_speaker_dialogue`：最终 speech 只有一个 speaker；
+-- `multi_language`：chunk 检测到多个语言；
+-- `multi_language` 是预期的 Qwen 路由条件，但当前筛选器仍会把它作为 chunk 级审计标记写入异常原因，应按项目验收规则决定是否剔除。
++多语言本身是正常路由条件；异常筛选依据最终对齐错误和词时间戳问题。
+ 
+ 异常数据不会静默丢弃。每个异常 speech 都保留完整 JSON、`anomaly_reasons` 和 `anomaly_chunks`，并在 `anomaly_summary.json` 中汇总。
+ 
+@@ -360,23 +358,18 @@
+ │   └── route_inputs/
+ │       ├── mfa_recordings/*.json
+ │       ├── qwen_fa_input.jsonl
+-│       ├── qwen_audio_chunks/*.wav
++│       ├── qwen_audio_chunks/*.wav            # 仅旧流程使用
+ │       └── messy_rerun/{chunk,speech}/...
+-├── pure_mfa/
+-│   ├── manifest.jsonl
+-│   ├── state.json
+-│   ├── logs/*.log
++├── pure_mfa/                                # 兼容旧目录名，实际是完整混合 FA
++│   ├── input_manifest.jsonl
++│   ├── baseline_mfa/                         # 各语言 MFA 基线和缓存
++│   ├── fallback_mfa/                         # 语言子 chunk MFA 和缓存
++│   ├── raw_qwen_predictions.jsonl
++│   ├── alignment_predictions.jsonl           # 最终混合结果，recording 坐标
+ │   ├── batch_results/*.jsonl.gz
+-│   ├── summary.json
+-│   ├── error_stats.json
+-│   └── unresolved.json
+-├── qwen_fa/
+-│   ├── qwen_predictions.jsonl
+-│   ├── alignment_predictions.jsonl
+-│   ├── error_stats.json
+-│   ├── unresolved.json
+-│   ├── metadata.json
+-│   └── runtime.json
++│   ├── boundary_repairs.json
++│   ├── failures.jsonl
++│   └── summary.json
+ ├── speech_fa_reconciled/
+ │   ├── speech_archive.json                     # FA 后权威保留 archive
+ │   ├── background_audio.json                   # 有文本但对不齐的 chunk
+@@ -494,7 +487,7 @@
+     Path('sz-fa/src/anomaly_filter.py'),
+     Path('models/mfa-english/dictionary/english_us_arpa.dict'),
+     Path('models/mfa-english/english_us_arpa.zip'),
+-    Path('models/qwen3-asr/checkpoints/Qwen3-ForcedAligner-0.6B'),
++    Path('sz-fa/models/qwen3-forced-aligner/checkpoints'),
+ ]
+ for path in checks:
+     print(('OK   ' if path.exists() else 'MISS '), path)

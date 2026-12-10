@@ -2,6 +2,7 @@
 """Split complete speech FA records from auditable anomalous speech records."""
 import argparse, json, re
 from pathlib import Path
+from alignment_validation import content_issues, granularity_issues
 
 
 def read_jsonl(path):
@@ -59,9 +60,17 @@ def main():
         for chunk in chunks:
             flags = []
             langs = set(chunk.get('languages') or []) - {'unknown'}
-            if len(langs) > 1: flags.append('multi_language')
+            # Multilingual chunks are handled by the hybrid aligner.
             if chunk.get('id') in background_by_id:
                 flags.append('missing_fa_alignment')
+            if content_issues(chunk.get('words') or [], chunk.get('text', '')):
+                flags.append('alignment_content_error')
+            if granularity_issues(chunk.get('words') or []):
+                flags.append('alignment_granularity_error')
+            if chunk.get('alignment_issues'):
+                flags.append('alignment_error')
+            if any(abs(float(w.get('end', 0)) - float(w.get('start', 0))) <= 1e-7 for w in chunk.get('words', [])):
+                flags.append('zero_duration_word')
             if chunk.get('messy_code') or chunk.get('alignment_status') == 'failed':
                 flags.append('asr_messy_code' if chunk.get('messy_code') else 'alignment_error')
             q = qwen.get(chunk.get('id'))

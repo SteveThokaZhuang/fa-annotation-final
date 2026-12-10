@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build speech archives and speech-level MFA/Qwen-FA route inputs."""
+"""Build speech archives and MFA-first chunk route inputs."""
 import argparse
 import collections
 import hashlib
@@ -16,7 +16,7 @@ LANG_RANGES = {
     'ja': re.compile(r'[\u3040-\u30ff\u31f0-\u31ff]'),
     'ko': re.compile(r'[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]'),
     'th': re.compile(r'[\u0e00-\u0e7f]'),
-    'vi': re.compile(r'[ăâđêôơưĂÂĐÊÔƠƯ]'),
+    'vi': re.compile(r'[ăâđêôơưĂÂĐÊÔƠƯ\u1ea0-\u1ef9]'),
     'ar': re.compile(r'[\u0600-\u06ff]'),
     'ru': re.compile(r'[\u0400-\u04ff]'),
     'hi': re.compile(r'[\u0900-\u097f]'),
@@ -58,10 +58,10 @@ def languages(text, evidence=()):
     text = text or ''
     evidence_codes = {code for value in evidence if (code := normalize_language(value))}
     found = {key for key, pattern in LANG_RANGES.items() if pattern.search(text)}
-    if 'ja' in found and 'zh' not in evidence_codes:
+    if ('ja' in found or 'ja' in evidence_codes) and 'zh' not in evidence_codes:
         found.discard('zh')
     found.update(evidence_codes)
-    if re.search(r'[A-Za-z]', text) and not evidence_codes.intersection({'vi'}):
+    if re.search(r'[A-Za-z]', text) and 'vi' not in (evidence_codes | found):
         found.add('en')
     return sorted(found) or ['unknown']
 
@@ -240,9 +240,10 @@ def main():
         if has_messy and args.rerun_results:
             route, status = 'failed by asr messy code', 'failed by asr messy code'
         else:
-            route, status = ('qwen-fa' if len(speech_languages) > 1 else 'mfa'), ('pending_asr_messy_review' if has_messy else 'complete')
+            route, status = 'mfa', ('pending_asr_messy_review' if has_messy else 'complete')
         for row in all_chunks:
-            row['speech_language_set'] = speech_languages; row['speech_route'] = route; row['route'] = route
+            row['speech_language_set'] = speech_languages; row['speech_route'] = route
+            row['route'] = ('qwen-fa' if len(row['languages']) > 1 else 'mfa') if route == 'mfa' else route
         speech = dict(speech_id=speech_id, route=route, languages=speech_languages,
                       speakers={sp: [r['id'] for r in all_chunks if r['speaker'] == sp] for sp in ('speaker_1', 'speaker_2')},
                       chunks=all_chunks, speaker_count=len({r['speaker'] for r in all_chunks}), status=status)
@@ -264,16 +265,9 @@ def main():
                                            text=row.get('text', ''), language='auto'))
         if route == 'mfa':
             payload = dict(speech_id=speech_id, chunks=[dict(id=row['id'], text=row.get('text', ''),
-                              chunk=row['_chunk'], speaker=row['speaker'], language=row['languages'][0] if row['languages'] else 'unknown') for row in all_chunks])
+                              chunk=row['_chunk'], speaker=row['speaker'], language=row['languages'][0] if row['languages'] else 'unknown',
+                              language_evidence=row.get('language_evidence', [])) for row in all_chunks])
             (mfa_recordings / f'{len(speeches):08d}.json').write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        elif route == 'qwen-fa':
-            for row in all_chunks:
-                qwen_path = qwen_audio / (safe_filename(row['id']) + '.wav'); materialize_chunk(row, qwen_path)
-                qwen_input.append(dict(id=row['id'], speech_id=speech_id, speaker=row['speaker'], audio=str(qwen_path),
-                                       text=row.get('text', ''), duration=row['duration'], chunk_start=0., chunk_end=row['duration'],
-                                       channel=row.get('channel'), language=row['languages'][0] if len(row['languages']) == 1 else 'auto',
-                                       source_chunk_start=row['start'], source_chunk_end=row['end'],
-                                       source_audio_path=row.get('audio_path') or row.get('path')))
 
     total_words = qwen_words = qwen_zero_words = zero_words = zero_chunks = zero_speeches = 0
     for speech in speeches:
@@ -288,6 +282,8 @@ def main():
     summary = dict(status='complete', speeches=len(speeches), chunks=sum(len(s['chunks']) for s in speeches),
                    routes={'mfa': sum(s['route'] == 'mfa' for s in speeches), 'qwen_fa': sum(s['route'] == 'qwen-fa' for s in speeches),
                            'failed_by_asr_messy_code': sum(s['route'] == 'failed by asr messy code' for s in speeches)},
+                   routing_policy='MFA baseline for all chunks; multilingual chunks replaced by Qwen; zero-duration Qwen -> language-subchunk MFA',
+                   chunk_routes=dict(collections.Counter(row['route'] for speech in speeches for row in speech['chunks'])),
                    language_counts=dict(counts), qwen_fa_zero_duration_word_rate=qwen_zero_words / qwen_words if qwen_words else 0.,
                    qwen_fa_zero_duration_words=qwen_zero_words, qwen_fa_total_words=qwen_words, zero_duration_words=zero_words,
                    total_words=total_words, zero_duration_chunk_rate=zero_chunks / max(1, sum(len(s['chunks']) for s in speeches)),

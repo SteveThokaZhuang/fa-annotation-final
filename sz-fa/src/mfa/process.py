@@ -187,10 +187,6 @@ def main():
     stats.pop('sentences')
     stats.pop('bad_sentences')
     stats.pop('sentence_error_rate')
-    for row in predictions:
-        # Unknown words need review even when their intervals are well formed.
-        row['issues'].extend(dict(index=i, text=w['text'], start=w['start'], end=w['end'], reason='oov')
-                             for i, w in enumerate(row['words']) if w['text'] in {'<unk>', 'spn'})
     stats['empty_transcript_chunks'] = sum(not r['text'].strip() for r in predictions)
     stats['needs_review_chunks'] = sum(bool(r.get('error') or r['issues']) for r in predictions)
     stats['mfa_boundary_modes'] = boundary_modes
@@ -210,7 +206,7 @@ def main():
                    rtf=seconds / duration, mfa_exit_code=status)
     write_json(args.output / 'runtime.json', runtime)
     print(json.dumps(dict(runtime=runtime, stats=stats)), flush=True)
-    if status != 0 or failures:
+    if status != 0 or failures or stats['needs_review_chunks']:
         raise SystemExit(1)
 
 

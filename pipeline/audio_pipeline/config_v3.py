@@ -185,7 +185,7 @@ def validate_nested(cfg,res):
       'vad':'speech_threshold min_speech_ms padding merge_gap chunk_seconds gpu_batch_size min_chunk_seconds min_silence_seconds fallback_search_seconds energy_window_ms',
       'dnsmos':'window_seconds hop_seconds window_batch_size prepare_workers prepare_lookahead prepare_max_gib prefetch_recordings',
       'enhance':'host_headroom_fraction gpu_headroom_fraction assembly_block_seconds method_version parallel_segments auto_policy target_seconds max_segment_seconds min_segment_seconds boundary_search_seconds min_silence_seconds context_seconds crossfade_seconds channel_batch_size estimated_gpu_gib_per_second estimated_ram_gib_per_second gru_chunk_frames max_estimated_ram_gib max_gpu_seconds max_seconds prepare_max_gib prepare_workers prepare_lookahead prefetch_recordings prepare_spectral_features async_audio_write',
-      'asr':'language max_new_tokens batch_size adaptive',
+      'asr':'language max_new_tokens batch_size adaptive english_backchannel_map english_backchannel_map_sha256',
       'disagreement':'language reference metric threshold',
       'rover':'unit alpha null_confidence',
       'align':'language batch_size adaptive timestamp_tolerance'}

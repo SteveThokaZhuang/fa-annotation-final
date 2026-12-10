@@ -1,10 +1,4 @@
-"""Qwen forced alignment with official MFA resources for Asian languages.
-
-The Qwen aligner already supports Japanese, Korean, Thai, and Vietnamese.  A
-language-specific MFA dictionary/acoustic-model pair is needed only for the
-sentence repair fallback.  This adapter keeps the normal Qwen/MFA flow and
-normalizes the lab text to the orthography expected by the selected MFA model.
-"""
+"""Asian language resource selection for the default MFA-first hybrid adapter."""
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import re

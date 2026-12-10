@@ -54,6 +54,8 @@ def run_job(job, resident=None):
     from .limits import check_host
     scratch=Path(optimization.get('scratch_root','/tmp/audio-pipeline-optimized'))
     scratch.mkdir(parents=True,exist_ok=True)
+    from .runtime_cache import configure as configure_runtime_cache
+    configure_runtime_cache(scratch)
     tempfile.tempdir=str(scratch)
     ipc=Path(optimization.get('ipc_root',scratch))
     ipc.mkdir(parents=True,exist_ok=True)
@@ -184,6 +186,9 @@ def run_job(job, resident=None):
                 raise RuntimeError('Source changed during inference')
             value['_provenance']=dict(signature=task['signature'],model=job['model'],stage=job['stage'],input={k:v for k,v in item.items() if k!='hypotheses'},
                                      checkpoint=job.get('checkpoint'),adapter_version=job['adapter_version'])
+            if job['stage'] in ASR_STAGES:
+                from .text_mapping import apply_asr_mapping
+                apply_asr_mapping(value, job['settings'])
             if job['stage'] in ASR_STAGES and hypothesis_error(value):
                 raise RuntimeError('ASR hypothesis rejected: '+hypothesis_error(value))
             validate(value)

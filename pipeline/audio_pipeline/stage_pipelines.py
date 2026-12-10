@@ -248,6 +248,11 @@ def settings_for(job):
 
 
 def enabled(job):
+    # The native wrapper calls Qwen directly and bypasses MFA-first routing.
+    module=str(job.get('module','')).replace('\\','/')
+    if (job.get('model')=='align' and 'qwen3-fa-mfa/final_script/' in module
+            and not module.endswith('/legacy_adapter.py')):
+        return False
     if not settings_for(job).get('enabled',False):return False
     model=job.get('model')
     if model in ('qwen3_asr','fireredasr'):return job['settings'].get('engine')=='vllm'

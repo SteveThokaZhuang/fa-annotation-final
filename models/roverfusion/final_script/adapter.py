@@ -17,6 +17,18 @@ class Adapter:
                 routing=item['routing'],systems_used=0,expected_systems=3 if item['routing']=='high' else 2,
                 missing_systems=len(hypotheses),transcript_status='no_transcript',
                 error='No successful ASR hypothesis is available',confidence_available=False)
+        nonempty=[h for h in available if h['text'].strip()]
+        if len(nonempty)==1 and len(available)>1:
+            selected=nonempty[0]
+            return dict(text=selected['text'],tokens=tokens(selected['text'],self.cfg['unit']),
+                chunk=item['chunk'],hypotheses=hypotheses,routing=item['routing'],
+                transcript_status='single_model',systems_used=1,
+                expected_systems=3 if item['routing']=='high' else 2,
+                missing_systems=len(hypotheses)-len(available),
+                successful_systems=len(available),empty_systems_ignored=len(available)-1,
+                nonempty_fallback=True,selected_hypothesis_index=next(
+                    i for i,h in enumerate(hypotheses) if h is selected),
+                normalization=self.cfg['unit'],confidence_available=False)
         sequences=[tokens(h['text'],self.cfg['unit']) for h in available]
         if len(sequences)==1:
             fused=sequences[0]
@@ -33,15 +45,15 @@ class Adapter:
     def process_batch(self,items):
         """Fuse independent chunks per system-count group, retaining input order.
 
-        Separate utterance IDs prevent cross-chunk alignments. Empty successful
-        hypotheses remain votes; missing/failed systems are excluded just as in
-        process(). The worker retries a failed batch one chunk at a time.
+        Separate utterance IDs prevent cross-chunk alignments. A sole nonempty
+        successful hypothesis is retained directly; otherwise successful empty
+        hypotheses remain votes. Failed systems are excluded as in process().
         """
         groups=defaultdict(list)
         results={}
         for index,item in enumerate(items):
             available=[h for h in item['hypotheses'] if h is not None and not hypothesis_error(h)]
-            if len(available)<2:
+            if len(available)<2 or sum(bool(h['text'].strip()) for h in available)==1:
                 results[index]=self.process(item)
             else:
                 groups[len(available)].append((index,item,available))

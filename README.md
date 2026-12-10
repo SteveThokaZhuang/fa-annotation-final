@@ -6,7 +6,9 @@
 sz-fa/run_fa_pipeline.py
 ```
 
-它把上游 V3 的录音级结果恢复为一个 speech 一个 JSON 记录，再根据整个 speech 的语言集合选择 MFA 或 Qwen Forced Aligner，最后回收失败块、生成可交付数据，并把异常 speech 单独保存供复核。
+它把上游 V3 的录音级结果恢复为一个 speech 一个 JSON 记录。默认 FA 采用所有 chunk 先 MFA、仅多语言 chunk 用 Qwen 替换的混合逻辑；Qwen 零时长词按语言子 chunk 回退 MFA，最后统一检查边界、回收失败块并生成可交付数据。
+
+补丁基线、默认入口、兼容方式和验证结果见 [FA 补丁说明](docs/fa_mfa_first_patch_20261130.md)，可分发补丁及应用步骤见 [patches/README.md](patches/README.md)。
 
 ## 处理范围
 
@@ -24,13 +26,15 @@ sz-fa/run_fa_pipeline.py
   -> ASR3
   -> ROVER
   -> speech 级聚合与语言判断
-  -> MFA 或 Qwen FA
+  -> 所有 chunk 先 MFA，多语言 chunk 用 Qwen 替换
+  -> Qwen 零时长/失效锚点按语言子 chunk 回退 MFA
+  -> 20 ms / 90% 约束下统一拼接
   -> FA 失败块回收
   -> 异常筛选
   -> fa_data/ 与 fa_anomalies/
 ```
 
-上游阶段仍按录音 chunk 工作。FA 阶段通过 `Mapping_with_rover/*_with_rover_manifest.json` 将两个 speaker 的 ROVER 结果合并为一个 speech，因此最终的路由单位是 speech，而不是单个 chunk。
+上游阶段仍按录音 chunk 工作。FA 阶段通过 `Mapping_with_rover/*_with_rover_manifest.json` 将两个 speaker 的 ROVER 结果合并为一个 speech，speech 保留组织和导出结构，FA 后端选择单位是单个 chunk。
 
 每个 speech 会保留：
 
@@ -64,10 +68,10 @@ python3 sz-fa/run_fa_pipeline.py \
   --resources config/resources.v3.2gpu.yaml
 ```
 
-混合语言 speech 才需要 Qwen FA。默认 checkpoint 是：
+单个 chunk 检测到多语言时才需要 Qwen FA。默认 checkpoint 是：
 
 ```text
-models/qwen3-asr/checkpoints/Qwen3-ForcedAligner-0.6B
+sz-fa/models/qwen3-forced-aligner/checkpoints
 ```
 
 可显式覆盖 Qwen 环境、checkpoint、设备和 batch size：
@@ -111,7 +115,7 @@ python3 sz-fa/run_fa_pipeline.py \
 | `--mfa-python` | `models/mfa/bin/python` | MFA 运行时 Python |
 | `--mfa-jobs` | `32` | 每个 MFA batch 的并行 job 数 |
 | `--mfa-timeout` | `14400` 秒 | 单个 MFA batch 超时 |
-| `--qwen-checkpoint` | `models/qwen3-asr/checkpoints/Qwen3-ForcedAligner-0.6B` | Qwen FA checkpoint |
+| `--qwen-checkpoint` | `sz-fa/models/qwen3-forced-aligner/checkpoints` | Qwen FA checkpoint |
 | `--qwen-python` | `$QWEN_PYTHON`，否则集群 qwen 环境 | Qwen FA Python |
 | `--qwen-device` | `cuda:0` | Qwen FA 设备 |
 | `--qwen-batch-size` | `4` | Qwen FA 推理 batch size |
@@ -127,14 +131,14 @@ QWEN_PYTHON=/path/to/qwen/bin/python \
 python3 sz-fa/run_fa_pipeline.py ...
 ```
 
-当前脚本的上游命令固定使用：
+脚本的上游配置默认使用以下文件，可分别通过 `--pipeline-config` 和 `--datasets` 覆盖：
 
 ```text
 config/pipeline.v3.oto104_magiczh.yaml
 config/datasets.v3.oto104_magiczh.local.yaml
 ```
 
-如需运行其他数据集，先检查并修改这两个配置，或使用 `--skip-upstream` 直接消费已经生成的 ROVER recording JSON。
+如需重跑指定完整录音，可通过 `--datasets` 指定包含 JSONL manifest 的数据集配置，manifest 的每行提供 `id`、`path` 和 `relative_path`。保留原始 recording ID，并在 `--mapping` 中提供所选对话的两个 speaker，确保新 ROVER 输出能正确聚合为 speech。
 
 ## 输入数据
 
@@ -173,6 +177,12 @@ mapping 是 JSON 数组。正常的双 speaker speech 应提供一个 speech ID 
 
 ### 英文 backchannel 词表修正
 
+上游 ASR 还支持在 `settings.asr` 中配置 `english_backchannel_map` 和
+`english_backchannel_map_sha256`。启用后，三个 ASR 的成功输出会在进入
+disagreement 和 ROVER 之前应用同一词表；仅模型语言或配置语言含英文证据时生效。
+输出中的 `asr_text_mapping` 保存词表 SHA256 和替换事件，发生替换时另存
+`text_before_asr_mapping`。未配置时维持原有上游行为。
+
 语言标记完成后、生成 MFA/Qwen FA 输入前，`process_speeches.py` 会对含有
 `en` 标签的 chunk 应用仓库根目录的 `mapping_flexible_v2.json`。该文件从
 `Final_post_processing_v3/mapping_list/mapping_flexible_v2.json` 复制而来，作为
@@ -190,13 +200,14 @@ mapping 是 JSON 数组。正常的双 speaker speech 应提供一个 speech ID 
 `run_fa_pipeline.py` 和 `process_speeches.py`；只有经过语言标记且含英文的 chunk
 才会调用词表。
 
-语言集合在 speech 级合并：
+语言集合保留在 speech 级供审计；所有 chunk 进入 MFA 基线输入，并逐 chunk 决定替换后端：
 
 ```python
-route = "qwen-fa" if len(speech_languages) > 1 else "mfa"
+speech_route = "mfa"
+chunk_route = "qwen-fa" if len(chunk_languages) > 1 else "mfa"
 ```
 
-因此，同一个混合语言 speech 的所有 chunk 都进入 Qwen FA；单语言 speech 的所有 chunk 都进入 MFA。路由只在 speech 级决定，不会因为某一个 chunk 的语言不同而拆成两条后端。
+多个单语言 chunk 组成的多语言 speech 不会整体送入 Qwen。Qwen 子段切分失败时重新估计音频分区，再由对应语言 MFA 产生最终词时间，详细规则见补丁说明。
 
 ## 各阶段说明
 
@@ -231,11 +242,11 @@ ROVER recording JSON 位于：
 - 为 chunk 保存 speaker、语言证据、语言集合和原始 chunk 信息；
 - 在英文标签确认后修正英文 backchannel 映射；
 - 识别乱码文本；
-- 为 MFA 或 Qwen 物化所需的 WAV；
-- 生成 MFA JSON 输入和 Qwen JSONL 输入；
+- 将全部 chunk 写入 MFA 基线输入；
+- 由混合 runner 按需裁剪多语言 chunk 的 Qwen 音频；
 - 生成 speech 级 summary 和乱码重跑计划。
 
-### 3. 纯语言 speech：MFA
+### 3. 全部 chunk 的 MFA 基线
 
 MFA 由 `sz-fa/src/run_recordings_mfa.py` 调用，底层实现是 `sz-fa/src/mfa/process.py`，运行在 CPU。wrapper 会：
 
@@ -255,21 +266,15 @@ models/mfa-english/dictionary/english_us_arpa.dict
 models/mfa-english/english_us_arpa.zip
 ```
 
-中文、日文、韩文、泰文和越南文需要对应的 dictionary、acoustic model、tokenizer 和语言 adapter。`run_fa_pipeline.py` 的纯 MFA 默认参数不会自动按 speech 语言替换资源；非英文数据应在运行前确认资源配置，或单独调用 `run_recordings_mfa.py` 指定 `--dictionary`、`--acoustic-model` 和必要的 `--mfa-language`。
+混合 runner 按 chunk 语言自动选择英文、中文、日文、韩文、泰文或越南文的字典和声学模型；多语言基线使用主语言。可通过 `--mfa-resource-config` 显式提供其他语言资源。缺少模型时明确失败。
 
-### 4. 混合语言 speech：Qwen FA
+### 4. 多语言 chunk 的 Qwen 替换和 MFA 回退
 
-Qwen 路由由 `sz-fa/src/qwen3-fa/process.py` 执行。speech 聚合阶段为每个 chunk 生成精确裁剪的 WAV，并在 `qwen_fa_input.jsonl` 中保留：
+由 `sz-fa/src/run_hybrid_fa.py` 统一执行：Qwen 对多语言 chunk 对齐，正常结果替换该 chunk 的 MFA 基线。出现零时长词时，根据 Qwen 词序列划分连续语言子段，每段使用正确语言 MFA。若时间锚点重合、倒序或非有限，则按各语言段文本长度比例分配音频裁剪范围，标记 `estimated_audio_partition=true`，最终词时间仍由 MFA 生成。
 
-- chunk ID 和 speech ID；
-- speaker；
-- 裁剪 WAV 路径；
-- ASR 文本；
-- `chunk_start`、`chunk_end`；
-- 原始 recording 坐标；
-- 单语言提示或 `auto`。
+插入结果固定，邻接 MFA 词按需传播压缩：单端点最多移动 20 ms、每词至少保留原时长的 90%，优先消耗间隙，同时遵守各词自己的 chunk 边界。不能满足时明确失败。V3 adapter 在录音导出时再次处理跨批次接触。
 
-Qwen 输出保留 chunk 本地坐标；`reconcile_mfa.py` 会按原始 chunk 起点转换回 recording 坐标。Qwen 会审计：非有限时间、零时长、负时长、越界、非单调和重叠词，并将错误写入 `error_stats.json`、`unresolved.json` 和预测 JSONL。
+最终输出统一使用 recording 坐标；reconcile 不再重复叠加 chunk 偏移。多语言和已经修复的原始 Qwen 零时长词不会单独导致最终异常。
 
 ### 5. 乱码文本重跑
 
@@ -328,8 +333,7 @@ fa_anomalies/  # 带异常原因的 speech JSON
 - `zero_duration_word`：词时间戳为零时长；
 - `asr_messy_code`：乱码仍存在或被标记为乱码；
 - `only_one_speaker_dialogue`：最终 speech 只有一个 speaker；
-- `multi_language`：chunk 检测到多个语言；
-- `multi_language` 是预期的 Qwen 路由条件，但当前筛选器仍会把它作为 chunk 级审计标记写入异常原因，应按项目验收规则决定是否剔除。
+多语言本身是正常路由条件；异常筛选依据最终对齐错误和词时间戳问题。
 
 异常数据不会静默丢弃。每个异常 speech 都保留完整 JSON、`anomaly_reasons` 和 `anomaly_chunks`，并在 `anomaly_summary.json` 中汇总。
 
@@ -360,23 +364,18 @@ fa_anomalies/  # 带异常原因的 speech JSON
 │   └── route_inputs/
 │       ├── mfa_recordings/*.json
 │       ├── qwen_fa_input.jsonl
-│       ├── qwen_audio_chunks/*.wav
+│       ├── qwen_audio_chunks/*.wav            # 仅旧流程使用
 │       └── messy_rerun/{chunk,speech}/...
-├── pure_mfa/
-│   ├── manifest.jsonl
-│   ├── state.json
-│   ├── logs/*.log
+├── pure_mfa/                                # 兼容旧目录名，实际是完整混合 FA
+│   ├── input_manifest.jsonl
+│   ├── baseline_mfa/                         # 各语言 MFA 基线和缓存
+│   ├── fallback_mfa/                         # 语言子 chunk MFA 和缓存
+│   ├── raw_qwen_predictions.jsonl
+│   ├── alignment_predictions.jsonl           # 最终混合结果，recording 坐标
 │   ├── batch_results/*.jsonl.gz
-│   ├── summary.json
-│   ├── error_stats.json
-│   └── unresolved.json
-├── qwen_fa/
-│   ├── qwen_predictions.jsonl
-│   ├── alignment_predictions.jsonl
-│   ├── error_stats.json
-│   ├── unresolved.json
-│   ├── metadata.json
-│   └── runtime.json
+│   ├── boundary_repairs.json
+│   ├── failures.jsonl
+│   └── summary.json
 ├── speech_fa_reconciled/
 │   ├── speech_archive.json                     # FA 后权威保留 archive
 │   ├── background_audio.json                   # 有文本但对不齐的 chunk
@@ -494,7 +493,7 @@ checks = [
     Path('sz-fa/src/anomaly_filter.py'),
     Path('models/mfa-english/dictionary/english_us_arpa.dict'),
     Path('models/mfa-english/english_us_arpa.zip'),
-    Path('models/qwen3-asr/checkpoints/Qwen3-ForcedAligner-0.6B'),
+    Path('sz-fa/models/qwen3-forced-aligner/checkpoints'),
 ]
 for path in checks:
     print(('OK   ' if path.exists() else 'MISS '), path)

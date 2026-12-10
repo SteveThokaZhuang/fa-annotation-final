@@ -84,10 +84,13 @@ class QwenAligner:
 
     def language(self, row):
         language = row.get('language') or self.language_name
+        # The public aligner requires a tokenizer selector. Its generic
+        # tokenizer handles mixed Latin/CJK text without a language prompt.
+        # Do not reject mixed-language input before it reaches the model.
+        if language is None or str(language).strip().casefold() in ('', 'auto'):
+            return 'auto'
         aliases = {'en': 'English', 'zh': 'Chinese', 'ja': 'Japanese', 'ko': 'Korean'}
         language = aliases.get(language, language)
-        if language in (None, 'auto'):
-            raise ValueError('Alignment requires an explicit language')
         supported = self.model.get_supported_languages()
         if supported and language.casefold() not in {x.casefold() for x in supported}:
             raise ValueError('Unsupported alignment language: ' + language)

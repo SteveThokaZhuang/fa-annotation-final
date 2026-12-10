@@ -1,18 +1,19 @@
-"""Run Qwen, then CPU MFA chunk repair with midpoint sentence fallback."""
+"""Default to MFA-first chunk replacement; legacy repair requires opt-in."""
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT/'src'))
 sys.path.insert(0, str(ROOT/'src/qwen3-fa'))
 from process import parser, run
-from repair import SentenceRepair
 
 
 def main():
     p = parser()
+    p.add_argument('--fa-policy', choices=['hybrid', 'legacy'], default='hybrid')
     p.add_argument('--mfa-python', type=Path, default=ROOT/'models/mfa/bin/python')
-    p.add_argument('--dictionary', type=Path, default=ROOT/'models/mfa-english/dictionary/english_us_arpa.dict')
-    p.add_argument('--acoustic-model', type=Path, default=ROOT/'models/mfa-english/english_us_arpa.zip')
+    p.add_argument('--dictionary', type=Path, default=ROOT.parent/'models/mfa-english/dictionary/english_us_arpa.dict')
+    p.add_argument('--acoustic-model', type=Path, default=ROOT.parent/'models/mfa-english/english_us_arpa.zip')
     p.add_argument('--mfa-jobs', type=int, default=8)
     p.add_argument('--mfa-timeout', type=int, default=1800)
     p.add_argument('--padding', type=float, default=0.35)
@@ -20,6 +21,11 @@ def main():
     p.add_argument('--mfa-repair-scope', choices=['sentence', 'chunk'], default='chunk')
     p.add_argument('--no-mfa-sentence-fallback', action='store_false', dest='mfa_sentence_fallback', default=True)
     args = p.parse_args()
+    if args.fa_policy == 'hybrid':
+        from hybrid_bridge import cli_run
+        cli_run(args)
+        return
+    from repair import SentenceRepair
     for path in [args.mfa_python, args.dictionary, args.acoustic_model]:
         if not path.exists() and args.complex_handling == 'off':
             p.error('Missing MFA dependency: '+str(path))

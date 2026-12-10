@@ -125,7 +125,9 @@ def descriptor(stage,cfg,args):
         'enhance':[BASE/'models/deepfilternet3/final_script/preparation.py',BASE/'models/deepfilternet3/final_script/feature_preparation.py',BASE/'models/deepfilternet3/final_script/recurrent.py',BASE/'models/deepfilternet3/DeepFilterNet/df',BASE/'pipeline/audio_pipeline/staging.py'],
         'vad':[BASE/'vendor/vad_common.py',BASE/'pipeline/audio_pipeline/vad_preparation.py',BASE/'vendor/fireredvad/core/detect_model.py'],
         'dnsmos':[BASE/'models/dnsmos/scripts/test_dnsmos.py'],
-        'align':[BASE/'vendor/qwen_asr/inference/assets/korean_dict_jieba.dict'],
+        'align':[BASE/'vendor/qwen_asr/inference/assets/korean_dict_jieba.dict',
+                 BASE/'sz-fa/src', BASE/'models/qwen3-fa-mfa/final_script',
+                 BASE/'pipeline/audio_pipeline/hybrid_finalization.py'],
         'funasr':[BASE/'models/funasr/scripts/backend.py',BASE/'models/funasr/final_script/encoder_batching.py',BASE/'pipeline/audio_pipeline/asr_completion.py',BASE/'models/funasr/source/funasr'],
         'fireredasr':[BASE/'models/firered-asr2/final_script/backend.py',BASE/'pipeline/audio_pipeline/asr_completion.py',BASE/'models/firered-asr2/scripts/FireRedASR2S/fireredasr2s'],
         'rover':[BASE/'models/roverfusion/fuse.py']}.get(spec['model'],[])

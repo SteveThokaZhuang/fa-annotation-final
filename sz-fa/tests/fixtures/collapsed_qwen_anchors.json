@@ -1,0 +1,1396 @@
+[
+  {
+    "row": {
+      "id": "23e185861a5ccd928ae3bd67_c0_4261520_4271120",
+      "text": "oh eh what kind 个 time",
+      "chunk_start": 532.69,
+      "chunk_end": 533.89
+    },
+    "words": [
+      {
+        "text": "oh",
+        "start": 533.0100000000001,
+        "end": 533.0100000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "eh",
+        "start": 533.25,
+        "end": 533.33,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "what",
+        "start": 533.33,
+        "end": 533.4100000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "kind",
+        "start": 533.57,
+        "end": 533.6500000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "个",
+        "start": 533.6500000000001,
+        "end": 533.6500000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "time",
+        "start": 533.6500000000001,
+        "end": 533.6500000000001,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "515c045f55dfcc73577a89ca_c0_4652400_4660960",
+      "text": "हम hmm हम म",
+      "chunk_start": 581.55,
+      "chunk_end": 582.62
+    },
+    "words": [
+      {
+        "text": "हम",
+        "start": 581.79,
+        "end": 582.1099999999999,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hmm",
+        "start": 582.1099999999999,
+        "end": 582.1099999999999,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "हम",
+        "start": 582.1099999999999,
+        "end": 582.1099999999999,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "म",
+        "start": 582.1099999999999,
+        "end": 582.1099999999999,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "7f8cb9101fb30706544d765f_c0_2003520_2011760",
+      "text": "i eh and 是 is really",
+      "chunk_start": 250.44,
+      "chunk_end": 251.47
+    },
+    "words": [
+      {
+        "text": "i",
+        "start": 250.44,
+        "end": 250.76,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "eh",
+        "start": 250.76,
+        "end": 251.4,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "and",
+        "start": 251.4,
+        "end": 251.4,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "是",
+        "start": 251.4,
+        "end": 251.4,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "is",
+        "start": 251.4,
+        "end": 251.4,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "really",
+        "start": 251.4,
+        "end": 251.4,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "d86efad5ed46453d2bfc6efe_c0_2622880_2633600",
+      "text": "म hmm म",
+      "chunk_start": 327.86,
+      "chunk_end": 329.2
+    },
+    "words": [
+      {
+        "text": "म",
+        "start": 328.1,
+        "end": 328.58000000000004,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hmm",
+        "start": 328.58000000000004,
+        "end": 328.58000000000004,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "म",
+        "start": 328.58000000000004,
+        "end": 328.58000000000004,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "0c9dc71283080b5b927af4d6_c0_47454240_47491680",
+      "text": "hmm ss 了 hmm",
+      "chunk_start": 988.63,
+      "chunk_end": 989.41
+    },
+    "words": [
+      {
+        "text": "hmm",
+        "start": 988.71,
+        "end": 988.79,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "ss",
+        "start": 988.95,
+        "end": 988.95,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "了",
+        "start": 988.95,
+        "end": 988.95,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hmm",
+        "start": 988.95,
+        "end": 989.03,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "19123b88b962dba4b67c4699_c0_53754240_53820000",
+      "text": "um i 世 hmm hmm hmm",
+      "chunk_start": 1119.88,
+      "chunk_end": 1121.25
+    },
+    "words": [
+      {
+        "text": "um",
+        "start": 1120.2,
+        "end": 1120.2,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "i",
+        "start": 1120.3600000000001,
+        "end": 1120.3600000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "世",
+        "start": 1120.3600000000001,
+        "end": 1120.3600000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hmm",
+        "start": 1120.3600000000001,
+        "end": 1120.8400000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hmm",
+        "start": 1120.8400000000001,
+        "end": 1120.8400000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hmm",
+        "start": 1120.8400000000001,
+        "end": 1120.8400000000001,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "72ebd839380a098bc17f81d0_c0_98497920_98595840",
+      "text": "s 诶嘿嘿嘿 hahaha hey",
+      "chunk_start": 2052.04,
+      "chunk_end": 2054.08
+    },
+    "words": [
+      {
+        "text": "s",
+        "start": 2052.36,
+        "end": 2053.64,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "诶",
+        "start": 2053.64,
+        "end": 2053.64,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "嘿",
+        "start": 2053.64,
+        "end": 2053.64,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "嘿",
+        "start": 2053.64,
+        "end": 2053.64,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "嘿",
+        "start": 2053.64,
+        "end": 2053.64,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hahaha",
+        "start": 2053.64,
+        "end": 2053.64,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hey",
+        "start": 2053.64,
+        "end": 2053.64,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "817615693e7f3375b2b8c903_c0_57959040_58020960",
+      "text": "म um म",
+      "chunk_start": 1207.48,
+      "chunk_end": 1208.77
+    },
+    "words": [
+      {
+        "text": "म",
+        "start": 1207.8,
+        "end": 1208.3600000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "um",
+        "start": 1208.3600000000001,
+        "end": 1208.3600000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "म",
+        "start": 1208.3600000000001,
+        "end": 1208.3600000000001,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "b634d46ea73d2b22c13699ba_c0_143460960_143539680",
+      "text": "hmm-hmm-hmm h 唢 hahaha",
+      "chunk_start": 2988.77,
+      "chunk_end": 2990.41
+    },
+    "words": [
+      {
+        "text": "hmmhmmhmm",
+        "start": 2989.09,
+        "end": 2989.97,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "h",
+        "start": 2989.97,
+        "end": 2989.97,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "唢",
+        "start": 2989.97,
+        "end": 2989.97,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hahaha",
+        "start": 2989.97,
+        "end": 2989.97,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "dcfa298842453cd4e3d793ee_c0_277219680_277301760",
+      "text": "hey hey iandandnd 吗 hehehehe",
+      "chunk_start": 5775.41,
+      "chunk_end": 5777.12
+    },
+    "words": [
+      {
+        "text": "hey",
+        "start": 5775.73,
+        "end": 5776.45,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hey",
+        "start": 5776.45,
+        "end": 5776.45,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "iandandnd",
+        "start": 5776.45,
+        "end": 5776.69,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "吗",
+        "start": 5776.69,
+        "end": 5776.69,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hehehehe",
+        "start": 5776.69,
+        "end": 5776.69,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "826a14476a26563079892914_c0_27755217_27806814",
+      "text": "म um म",
+      "chunk_start": 629.37,
+      "chunk_end": 630.54
+    },
+    "words": [
+      {
+        "text": "म",
+        "start": 629.69,
+        "end": 630.09,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "um",
+        "start": 630.09,
+        "end": 630.09,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "म",
+        "start": 630.09,
+        "end": 630.09,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "7056bfb4d725d05210696432_c0_8421120_8524800",
+      "text": "hmm i 了 hm hm hm",
+      "chunk_start": 175.44,
+      "chunk_end": 177.6
+    },
+    "words": [
+      {
+        "text": "hmm",
+        "start": 175.92,
+        "end": 176.07999999999998,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "i",
+        "start": 176.4,
+        "end": 176.56,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "了",
+        "start": 176.56,
+        "end": 176.56,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hm",
+        "start": 176.56,
+        "end": 176.56,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hm",
+        "start": 176.56,
+        "end": 176.56,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hm",
+        "start": 176.56,
+        "end": 176.56,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "002459b342965d0e868571fa_c0_14541600_14604960",
+      "text": "म um म",
+      "chunk_start": 302.95,
+      "chunk_end": 304.27
+    },
+    "words": [
+      {
+        "text": "म",
+        "start": 303.34999999999997,
+        "end": 303.83,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "um",
+        "start": 303.83,
+        "end": 303.83,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "म",
+        "start": 303.83,
+        "end": 303.83,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "075bb095487e43328f63b5e4_c0_457440_531840",
+      "text": "re eh we 是 those tours",
+      "chunk_start": 19.06,
+      "chunk_end": 22.16
+    },
+    "words": [
+      {
+        "text": "re",
+        "start": 19.38,
+        "end": 19.7,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "eh",
+        "start": 19.7,
+        "end": 19.7,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "we",
+        "start": 20.5,
+        "end": 20.66,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "是",
+        "start": 20.66,
+        "end": 20.66,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "those",
+        "start": 20.66,
+        "end": 20.66,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "tours",
+        "start": 20.66,
+        "end": 20.66,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "0a6781dc449b94fa9ed64d38_c0_1336080_1362240",
+      "text": "um hss 了 uh huh",
+      "chunk_start": 55.67,
+      "chunk_end": 56.76
+    },
+    "words": [
+      {
+        "text": "um",
+        "start": 55.99,
+        "end": 56.07,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hss",
+        "start": 56.15,
+        "end": 56.31,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "了",
+        "start": 56.31,
+        "end": 56.31,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "uh",
+        "start": 56.31,
+        "end": 56.31,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "huh",
+        "start": 56.31,
+        "end": 56.31,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "22110b49166077757373ff77_c0_2900400_2930160",
+      "text": "um hsss 了 uh huh",
+      "chunk_start": 120.85,
+      "chunk_end": 122.09
+    },
+    "words": [
+      {
+        "text": "um",
+        "start": 121.16999999999999,
+        "end": 121.16999999999999,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hsss",
+        "start": 121.64999999999999,
+        "end": 121.64999999999999,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "了",
+        "start": 121.64999999999999,
+        "end": 121.64999999999999,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "uh",
+        "start": 121.64999999999999,
+        "end": 121.64999999999999,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "huh",
+        "start": 121.64999999999999,
+        "end": 121.64999999999999,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "3fc90efd5a06eb09e0cb6552_c0_2854320_3304320",
+      "text": "ha ha ha ha ha the 哈啊哈哈哈哈啊哈哈哈哈啊哈哈哈哈啊哈哈哈哈啊哈哈哈哈啊哈哈哈哈",
+      "chunk_start": 118.93,
+      "chunk_end": 137.68
+    },
+    "words": [
+      {
+        "text": "ha",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "ha",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "ha",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "ha",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "ha",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "the",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "啊",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "啊",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "啊",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "啊",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "啊",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "啊",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "哈",
+        "start": 118.93,
+        "end": 118.93,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "4b0656826c73ca34be0fdd0a_c0_7820400_7864320",
+      "text": "eh well 呃",
+      "chunk_start": 325.85,
+      "chunk_end": 327.68
+    },
+    "words": [
+      {
+        "text": "eh",
+        "start": 326.17,
+        "end": 326.17,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "well",
+        "start": 326.65000000000003,
+        "end": 327.69,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "呃",
+        "start": 327.69,
+        "end": 327.69,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "5d38c2790177ed5caac44674_c0_2278080_2308800",
+      "text": "हम hmm-hmm म",
+      "chunk_start": 94.92,
+      "chunk_end": 96.2
+    },
+    "words": [
+      {
+        "text": "हम",
+        "start": 95.24,
+        "end": 95.72,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hmmhmm",
+        "start": 95.72,
+        "end": 95.72,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "म",
+        "start": 95.72,
+        "end": 95.72,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "7e1234a6367ad2f59bc0728e_c0_5101440_5130000",
+      "text": "welcome eh but 不 not sure",
+      "chunk_start": 212.56,
+      "chunk_end": 213.75
+    },
+    "words": [
+      {
+        "text": "welcome",
+        "start": 213.12,
+        "end": 213.36,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "eh",
+        "start": 213.44,
+        "end": 213.52,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "but",
+        "start": 213.52,
+        "end": 213.52,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "不",
+        "start": 213.52,
+        "end": 213.52,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "not",
+        "start": 213.52,
+        "end": 213.52,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "sure",
+        "start": 213.52,
+        "end": 213.52,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "aac1ccbc15b38b93c04d0507_c0_5855280_5878080",
+      "text": "hey i 了吗 hahaha",
+      "chunk_start": 243.97,
+      "chunk_end": 244.92
+    },
+    "words": [
+      {
+        "text": "hey",
+        "start": 244.29,
+        "end": 244.37,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "i",
+        "start": 244.45,
+        "end": 244.53,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "了",
+        "start": 244.53,
+        "end": 244.53,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "吗",
+        "start": 244.53,
+        "end": 244.53,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hahaha",
+        "start": 244.53,
+        "end": 244.60999999999999,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "ab07ece10f196fd2f389f7e1_c0_3120720_3141600",
+      "text": "um meanthere 添 uh huh",
+      "chunk_start": 130.03,
+      "chunk_end": 130.9
+    },
+    "words": [
+      {
+        "text": "um",
+        "start": 130.19,
+        "end": 130.59,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "meanthere",
+        "start": 130.59,
+        "end": 130.59,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "添",
+        "start": 130.59,
+        "end": 130.59,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "uh",
+        "start": 130.59,
+        "end": 130.59,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "huh",
+        "start": 130.59,
+        "end": 130.59,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "ad5aa32117c3479fc7da46da_c0_2911920_2955120",
+      "text": "um yeah 相 hmm uh huh",
+      "chunk_start": 121.33,
+      "chunk_end": 123.13
+    },
+    "words": [
+      {
+        "text": "um",
+        "start": 121.64999999999999,
+        "end": 122.05,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "yeah",
+        "start": 122.21,
+        "end": 122.61,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "相",
+        "start": 122.61,
+        "end": 122.61,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hmm",
+        "start": 122.61,
+        "end": 122.69,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "uh",
+        "start": 122.77,
+        "end": 122.77,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "huh",
+        "start": 122.77,
+        "end": 122.77,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "adf60cb67f6a4adc746aafa1_c0_3471360_3508800",
+      "text": "heh heh and 了吗 hahaha",
+      "chunk_start": 144.64,
+      "chunk_end": 146.2
+    },
+    "words": [
+      {
+        "text": "heh",
+        "start": 144.95999999999998,
+        "end": 145.6,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "heh",
+        "start": 145.6,
+        "end": 145.6,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "and",
+        "start": 145.6,
+        "end": 145.6,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "了",
+        "start": 145.6,
+        "end": 145.6,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "吗",
+        "start": 145.6,
+        "end": 145.6,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hahaha",
+        "start": 145.6,
+        "end": 145.76,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "c8cee30adc7aeb7374a94f9a_c0_231360_259440",
+      "text": "हम म um म",
+      "chunk_start": 9.64,
+      "chunk_end": 10.81
+    },
+    "words": [
+      {
+        "text": "हम",
+        "start": 9.96,
+        "end": 10.040000000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "म",
+        "start": 10.040000000000001,
+        "end": 10.280000000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "um",
+        "start": 10.280000000000001,
+        "end": 10.280000000000001,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "म",
+        "start": 10.280000000000001,
+        "end": 10.280000000000001,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "d4209ae4164e911efd5d553b_c0_2489280_2520720",
+      "text": "um n 了 hmm",
+      "chunk_start": 103.72,
+      "chunk_end": 105.03
+    },
+    "words": [
+      {
+        "text": "um",
+        "start": 104.03999999999999,
+        "end": 104.44,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "n",
+        "start": 104.44,
+        "end": 104.6,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "了",
+        "start": 104.6,
+        "end": 104.6,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hmm",
+        "start": 104.6,
+        "end": 104.6,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "e474713bf5290d1293eda8f9_c0_179280_204240",
+      "text": "um in 应 hmm",
+      "chunk_start": 7.47,
+      "chunk_end": 8.51
+    },
+    "words": [
+      {
+        "text": "um",
+        "start": 7.79,
+        "end": 7.949999999999999,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "in",
+        "start": 8.43,
+        "end": 8.43,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "应",
+        "start": 8.43,
+        "end": 8.43,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "hmm",
+        "start": 8.43,
+        "end": 8.43,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "e53703b349a067679126f193_c0_3684960_3711840",
+      "text": "hey s 嘉 yeah",
+      "chunk_start": 153.54,
+      "chunk_end": 154.66
+    },
+    "words": [
+      {
+        "text": "hey",
+        "start": 153.85999999999999,
+        "end": 153.94,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "s",
+        "start": 154.01999999999998,
+        "end": 154.1,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "嘉",
+        "start": 154.1,
+        "end": 154.1,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "yeah",
+        "start": 154.1,
+        "end": 154.1,
+        "source": "qwen-fa"
+      }
+    ]
+  },
+  {
+    "row": {
+      "id": "f19dfa232f8c8c70271092c1_c0_751200_893280",
+      "text": "nah eh i just could have you know 能 could have passed on a business idea made up a business idea",
+      "chunk_start": 31.3,
+      "chunk_end": 37.22
+    },
+    "words": [
+      {
+        "text": "nah",
+        "start": 31.62,
+        "end": 31.86,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "eh",
+        "start": 32.42,
+        "end": 32.42,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "i",
+        "start": 32.42,
+        "end": 32.42,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "just",
+        "start": 32.42,
+        "end": 32.74,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "could",
+        "start": 32.74,
+        "end": 32.9,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "have",
+        "start": 32.9,
+        "end": 32.980000000000004,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "you",
+        "start": 32.980000000000004,
+        "end": 33.06,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "know",
+        "start": 33.06,
+        "end": 33.46,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "能",
+        "start": 33.46,
+        "end": 33.46,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "could",
+        "start": 33.46,
+        "end": 33.7,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "have",
+        "start": 33.7,
+        "end": 33.78,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "passed",
+        "start": 33.78,
+        "end": 34.1,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "on",
+        "start": 34.1,
+        "end": 34.18,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "a",
+        "start": 34.18,
+        "end": 34.26,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "business",
+        "start": 34.26,
+        "end": 34.660000000000004,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "idea",
+        "start": 34.660000000000004,
+        "end": 35.38,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "made",
+        "start": 35.38,
+        "end": 35.7,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "up",
+        "start": 35.7,
+        "end": 35.86,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "a",
+        "start": 35.86,
+        "end": 35.86,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "business",
+        "start": 35.86,
+        "end": 36.26,
+        "source": "qwen-fa"
+      },
+      {
+        "text": "idea",
+        "start": 36.26,
+        "end": 36.74,
+        "source": "qwen-fa"
+      }
+    ]
+  }
+]

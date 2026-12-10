@@ -136,7 +136,7 @@ stage_models:
     module: models/qwen3-fa-mfa/final_script/adapter.py
     checkpoint: /hbt_share02/202610/ob/ob_ppl_env_data/audio_pipeline_optimized/models/qwen3-asr/checkpoints/Qwen3-ForcedAligner-0.6B
     backend: public
-    mfa_python: models/mfa/bin/python
+    mfa_python: sz-fa/models/mfa/bin/python
     dictionary: models/mfa-english/dictionary/english_us_arpa.dict
     acoustic_model: models/mfa-english/english_us_arpa.zip
     mfa_jobs: 8

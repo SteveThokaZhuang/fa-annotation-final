@@ -29,6 +29,7 @@ _mfa_spec = importlib.util.spec_from_file_location('_mfa_process_impl', ROOT / '
 _mfa_module = importlib.util.module_from_spec(_mfa_spec)
 _mfa_spec.loader.exec_module(_mfa_module)
 normalize_mfa_words = _mfa_module.normalize_mfa_words
+from alignment_validation import content_issues
 
 
 def dump(path, value):
@@ -52,6 +53,7 @@ def load_rows(recordings):
                 text=item.get('text', '').strip(), audio=str(audio),
                 original_text=item.get('original_text', item.get('text', '').strip()),
                 language=item.get('language'),
+                language_evidence=item.get('language_evidence') or [],
                 recording_id=chunk.get('recording_id'),
                 chunk_start=start, chunk_end=end, duration=end - start,
                 channel=int(chunk.get('channel', 0)),
@@ -94,7 +96,11 @@ def _word_entries(aligned, work, task_id):
 
 
 def run_batch(rows, start, output, jobs, mfa_python, dictionary, acoustic, epsilon,
-              mfa_language=None, no_tokenization=False, no_threading=False, timeout=14400):
+              mfa_language=None, no_tokenization=False, no_threading=False, timeout=14400,
+              normalizer=normalize_mfa_words, start_method=None):
+    # MFA creates symlinks to intermediate archives; relative work paths
+    # produce broken link targets and silently empty alignment extraction.
+    output = Path(output).resolve()
     batch = rows[start:start + 5000]
     work_root = output / 'batches'
     batch_dir = work_root / f'b{start:07d}'
@@ -111,13 +117,17 @@ def run_batch(rows, start, output, jobs, mfa_python, dictionary, acoustic, epsil
             handle = handles[source]
             a, b = row['audio_start_sample'], row['audio_end_sample']
             if a is None or b is None:
-                a = round(row['chunk_start'] * handle.samplerate)
-                b = round(row['chunk_end'] * handle.samplerate)
+                origin = row.get('audio_time_origin', 0.)
+                a = round((row['chunk_start']-origin) * handle.samplerate)
+                b = round((row['chunk_end']-origin) * handle.samplerate)
             handle.seek(int(a))
             samples = handle.read(int(b) - int(a), dtype='float32', always_2d=True)
             if len(samples) == 0:
                 raise ValueError(f'Empty audio for {row["id"]}')
-            channel = row['channel'] if row['channel'] < samples.shape[1] else 0
+            requested_channel = row.get('audio_channel', row['channel'])
+            if not 0 <= requested_channel < samples.shape[1]:
+                raise ValueError(f'Invalid audio channel for {row["id"]}: {requested_channel}')
+            channel = requested_channel
             audio = samples[:, channel]
             if handle.samplerate != 16000:
                 audio = soxr.resample(audio, handle.samplerate, 16000)
@@ -132,9 +142,14 @@ def run_batch(rows, start, output, jobs, mfa_python, dictionary, acoustic, epsil
     env.update(PATH=str(prefix / 'bin') + os.pathsep + env.get('PATH', ''),
                LD_LIBRARY_PATH=str(prefix / 'lib') + os.pathsep + env.get('LD_LIBRARY_PATH', ''),
                MFA_ROOT_DIR=str(batch_dir / 'cache'), CUDA_VISIBLE_DEVICES='',
+               NUMBA_CACHE_DIR=env.get('NUMBA_CACHE_DIR', str(output / 'numba_cache')),
                OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
-    command = [str(mfa_python), '-c',
-               'from montreal_forced_aligner.command_line.mfa import mfa_cli; mfa_cli()',
+    cli_code = 'from montreal_forced_aligner.command_line.mfa import mfa_cli; mfa_cli()'
+    if start_method is not None:
+        if start_method not in {'fork', 'spawn', 'forkserver'}:
+            raise ValueError('Invalid multiprocessing start method')
+        cli_code = f'import multiprocessing as mp; mp.set_start_method({start_method!r}, force=True); ' + cli_code
+    command = [str(mfa_python), '-c', cli_code,
                'align', str(corpus), str(dictionary), str(acoustic), str(aligned),
                '--output_format', 'json', '--num_jobs', str(jobs),
                '--temporary_directory', str(temporary), '--single_speaker',
@@ -173,14 +188,19 @@ def run_batch(rows, start, output, jobs, mfa_python, dictionary, acoustic, epsil
                 words.append(dict(text=label, start=a, end=b, source='mfa'))
             if row['text'] and not words:
                 raise ValueError('MFA produced no words')
-            words, repair = normalize_mfa_words(words, row['chunk_start'], row['chunk_end'], epsilon)
+            issues = content_issues(words, row['text'])
+            if issues:
+                raise ValueError('Invalid MFA transcript: ' + ', '.join(x['reason'] for x in issues))
+            original_words = [dict(w) for w in words]
+            words, repair = normalizer(words, row['chunk_start'], row['chunk_end'], epsilon)
             modes[repair['mode']] += 1
-            result = dict(row, words=words, mfa_boundary_repair=repair)
+            result = dict(row, words=words, original_words=original_words, mfa_boundary_repair=repair,
+                          alignment_text=row['text'])
             result['text'] = row.get('original_text', row['text'])
             predictions.append(result)
         except Exception as exc:
             failures.append(dict(id=row['id'], error=str(exc)))
-            result = dict(row, words=[], error=str(exc))
+            result = dict(row, words=[], raw_mfa_words=words, error=str(exc))
             result['text'] = row.get('original_text', row['text'])
             predictions.append(result)
     output_batch = output / 'batch_results' / f'b{start:07d}.jsonl.gz'

@@ -1,10 +1,4 @@
-"""Mandarin Qwen FA + official Montreal Forced Aligner repair adapter.
-
-The normal V3 alignment adapter uses Qwen for the primary word timestamps and
-invokes MFA only for invalid sentences.  This adapter keeps that behavior but
-selects the official Mandarin MFA resources and writes Hanzi lab text in the
-form expected by ``mandarin_mfa``/``mandarin_china_mfa``.
-"""
+"""Mandarin resource selection for the default MFA-first hybrid adapter."""
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import unicodedata
@@ -31,7 +25,7 @@ def normalize_mandarin_lab(text):
 
 
 class Adapter(_BASE.Adapter):
-    """V3 adapter locked to Chinese Qwen alignment and Mandarin MFA repair."""
+    """V3 MFA-first adapter with official Mandarin baseline resources."""
 
     def __init__(self, job):
         language = str(job.get('settings', {}).get('language', 'Chinese'))

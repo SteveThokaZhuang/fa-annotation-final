@@ -1,0 +1,13 @@
+# Python 编译缓存
+*.pyc
+*.pyo
+__pycache__/
+
+# 构建产物
+build/
+dist/
+*.egg-info/
+
+# 虚拟环境
+.venv/
+venv/

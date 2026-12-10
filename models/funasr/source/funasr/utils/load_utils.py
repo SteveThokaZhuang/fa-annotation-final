@@ -32,7 +32,7 @@ def is_ffmpeg_installed():
     try:
         output = subprocess.check_output(["ffmpeg", "-version"], stderr=subprocess.STDOUT)
         return "ffmpeg version" in output.decode("utf-8")
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (subprocess.CalledProcessError, OSError):
         return False
 
 

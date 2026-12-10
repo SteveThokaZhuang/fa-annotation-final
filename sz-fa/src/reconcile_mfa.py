@@ -2,6 +2,7 @@
 """Merge MFA/Qwen alignment output and isolate failed chunks/speeches."""
 import argparse, gzip, json
 from pathlib import Path
+from alignment_validation import content_issues, granularity_issues
 
 def rows(root):
     out = {}
@@ -37,12 +38,26 @@ def main():
         speech_failure_reasons = []
         failed_chunks = []
         for chunk in speech.get('chunks', []):
-            is_mfa = speech.get('route') == 'mfa'
+            is_mfa = chunk['id'] in result or speech.get('route') == 'mfa'
             aligned = result.get(chunk['id'], {}) if is_mfa else qwen.get(chunk['id'], {})
-            backend = 'MFA' if is_mfa else 'Qwen FA'
+            backend = aligned.get('backend', 'MFA' if is_mfa else 'Qwen FA')
+            chunk['fa_backend'] = backend
+            # Check old/cached producer output as well as current predictions.
+            transcript = chunk.get('text', '')
+            if aligned.get('original_text') == transcript and aligned.get('alignment_text'):
+                transcript = aligned['alignment_text']
+            issues = list(aligned.get('issues') or []) + content_issues(aligned.get('words') or [], transcript) + granularity_issues(aligned.get('words') or [])
             reason = aligned.get('error') or (f'Missing {backend} alignment'
                      if chunk.get('text', '').strip() and not aligned.get('words') else None)
             fa_failed = bool(aligned.get('error') or (not aligned.get('words') and not chunk.get('text', '').strip()))
+            if issues and chunk.get('text', '').strip() and (aligned.get('words') or
+                    str(aligned.get('error', '')).startswith('Invalid MFA transcript:')):
+                # Text exists: preserve this speech segment for review. Alignment
+                # failure does not prove that the speech is background audio.
+                chunk.update(words=[], alignment_status='needs_review',
+                             alignment_issues=issues, timing_precision='segment')
+                kept.append(chunk)
+                continue
             if reason or fa_failed:
                 reason = reason or f'{backend} failed without ASR text'
                 if chunk.get('text', '').strip():
@@ -69,8 +84,9 @@ def main():
                     chunk['alignment_status'] = 'failed' if aligned.get('error') else 'aligned'
                     if aligned.get('error'):
                         chunk['alignment_error'] = aligned['error']
-                    if aligned.get('issues'):
-                        chunk['alignment_issues'] = aligned['issues']
+                    for key in ('issues', 'boundary_repair', 'mfa_boundary_repair', 'language_subchunks', 'fallback_reason'):
+                        if aligned.get(key):
+                            chunk['alignment_' + key if key == 'issues' else key] = aligned[key]
                 kept.append(chunk)
         speech['chunks'] = kept
         speech['background_audio_chunks'] = sum(x['conversation_id'] == speech['speech_id'] for x in background)
@@ -102,11 +118,15 @@ def main():
             zeros = sum(abs(float(w.get('end', 0)) - float(w.get('start', 0))) <= 1e-7 for w in words)
             zero_words += zeros; zero_chunks += bool(zeros); speech_zero |= bool(zeros)
         zero_speeches += speech_zero
-    for row in qwen.values():
+    hybrid_qwen = {key: value for key, value in result.items() if value.get('backend') in {'qwen-fa', 'mfa-subchunks'}}
+    for row in {**qwen, **hybrid_qwen}.values():
         words = row.get('words', [])
         qwen_words += len(words); qwen_zero_words += sum(abs(float(w.get('end', 0)) - float(w.get('start', 0))) <= 1e-7 for w in words)
         qwen_chunks += 1; qwen_failed += bool(row.get('error') or (row.get('text', '').strip() and not words))
-    summary = dict(speeches=len(kept_speeches), input_speeches=len(speeches), chunks=kept_total,
+    hybrid_summary_path = a.mfa_output / 'summary.json'
+    hybrid_summary = json.loads(hybrid_summary_path.read_text()) if hybrid_summary_path.exists() else {}
+    summary = dict(fallback_chunks=hybrid_summary.get('fallback_chunks', 0),
+                   raw_qwen_zero_duration_words=hybrid_summary.get('raw_qwen_zero_duration_words', 0), speeches=len(kept_speeches), input_speeches=len(speeches), chunks=kept_total,
                    background_audio_chunks=len(background), failure_speeches=len(failures),
                    qwen_fa_chunks=qwen_chunks, qwen_fa_words=qwen_words,
                    qwen_fa_zero_duration_words=qwen_zero_words,

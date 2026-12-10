@@ -28,8 +28,14 @@ def export_recordings(assembled,directory,check,write=atomic,workers=1,expected_
         key,values=pair
         check(force=True)
         values=sorted(values,key=lambda v:v['chunk']['start_sample'])
+        from .hybrid_finalization import reconcile
+        values,fa_boundaries=reconcile(values)
         output=dict(recording_channel=key,text=' '.join(v['text'] for v in values),
                     chunks=values,words=[w for v in values for w in v.get('words',[])])
+        if fa_boundaries is not None:
+            output['fa_boundary_repair']=fa_boundaries
+            output['fa_method']=fa_boundaries['method']
+            output['alignment_status']='needs_review' if fa_boundaries['failed_chunks'] else 'aligned'
         if expected_chunks is not None:
             expected=expected_chunks.get(key,set())
             actual={v['chunk']['id'] for v in values}

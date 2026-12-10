@@ -17,11 +17,12 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / 'src') not in sys.path:
     sys.path.insert(0, str(ROOT / 'src'))
 from complex_handling import ComplexHandler, add_arguments as add_complex_arguments
+from alignment_validation import content_issues, granularity_issues
 
 
-def word_issues(words, start, end, epsilon=1e-7):
+def word_issues(words, start, end, epsilon=1e-7, text=None):
     """Check every output unit: Chinese characters / space-language words."""
-    issues = []
+    issues = content_issues(words, text) + granularity_issues(words)
     previous_start = previous_end = start
     for i, word in enumerate(words):
         a, b = word['start'], word['end']
@@ -49,7 +50,8 @@ def audit(predictions):
     counts = collections.Counter()
     total_words = bad_chunks = failed_chunks = empty_chunks = bad_words = sentences = bad_sentences = 0
     for row in predictions:
-        issues = word_issues(row['words'], row['chunk_start'], row['chunk_end'])
+        issues = word_issues(row['words'], row['chunk_start'], row['chunk_end'],
+                             text=row.get('alignment_text', row['text']))
         row['issues'] = issues
         counts.update(x['reason'] for x in issues)
         bad_indices = {x['index'] for x in issues}
